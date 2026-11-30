@@ -28,8 +28,16 @@ if (p.proxyHost == null) p.proxyHost = ''
 if (p.proxyPort == null) p.proxyPort = 0
 if (p.proxyUser == null) p.proxyUser = ''
 if (p.proxyPass == null) p.proxyPass = ''
-if (!Array.isArray(p.launcherDirs)) p.launcherDirs = []
 if (!Array.isArray(p.launcherExts)) p.launcherExts = ['exe', 'lnk', 'bat', 'ps1', 'com']
+// 旧 prefs.json 的 launcherDirs 是纯字符串数组，这里统一成 { path, exts } 对象，
+// 免得后面按对象取值时踩到字符串。
+if (!Array.isArray(p.launcherDirs)) {
+  p.launcherDirs = []
+} else {
+  p.launcherDirs = (p.launcherDirs as any[])
+    .map((d) => (typeof d === 'string' ? { path: d, exts: [] } : { path: d?.path ?? '', exts: Array.isArray(d?.exts) ? d.exts : [] }))
+    .filter((d) => d.path)
+}
 
 // 左侧导航：tab → 右侧面板。默认打开终端组（老用户点开设置 most 常改的还是终端）。
 const tabs = [
@@ -47,6 +55,10 @@ const tab = ref<TabId>('terminal')
 // （刚打完逗号还没打下一个）不值得为它维护逐 token 的控件。
 const extsText = ref(p.launcherExts.join(', '))
 const dirNote = ref('')
+// 每个目录的专属后缀也用一个字符串框编辑，键取路径小写（Windows 路径不区分大小写）。
+// 初始值来自条目已存的 exts；保存时再拆回数组写进 p.launcherDirs。
+const dirExtsText = ref<Record<string, string>>({})
+for (const d of p.launcherDirs) dirExtsText.value[d.path.toLowerCase()] = (d.exts || []).join(', ')
 
 function parseExts(s: string): string[] {
   return s.toLowerCase().split(/[\s,;，；]+/).map((v) => v.replace(/^\./, '').trim()).filter(Boolean)
@@ -56,11 +68,12 @@ async function addDir() {
   try {
     const d = await api.PickLauncherDir()
     if (!d) return // 取消：空串不是错误
-    if (p.launcherDirs.some((v) => v.toLowerCase() === d.toLowerCase())) {
+    if (p.launcherDirs.some((v) => v.path.toLowerCase() === d.toLowerCase())) {
       dirNote.value = `这个目录已经在列表里：${d}`
       return
     }
-    p.launcherDirs.push(d)
+    p.launcherDirs.push({ path: d, exts: [] })
+    dirExtsText.value[d.toLowerCase()] = ''
     dirNote.value = ''
   } catch (e: any) {
     dirNote.value = `打开目录选择框失败：${e?.message || e}`
@@ -68,6 +81,8 @@ async function addDir() {
 }
 
 function removeDir(i: number) {
+  const d = p.launcherDirs[i]
+  if (d) delete dirExtsText.value[d.path.toLowerCase()]
   p.launcherDirs.splice(i, 1)
 }
 
@@ -174,6 +189,8 @@ onBeforeUnmount(() => { offIPU?.() })
 function doSave() {
   // 启动器后缀框落进对象：整列被清空时后端会补回出厂值（那不等于「不搜文件」）。
   p.launcherExts = parseExts(extsText.value)
+  // 每个目录的专属后缀从自己的字符串框拆回数组；留空即 exts=[]，后端只用全局后缀。
+  p.launcherDirs = p.launcherDirs.map((d) => ({ path: d.path, exts: parseExts(dirExtsText.value[d.path.toLowerCase()] || '') }))
   if (autostart.value !== autostartInit.value) {
     api.SetAutostart(autostart.value)
       .then(() => { autostartInit.value = autostart.value; autostartNote.value = '自启动设置已写入，下次登录生效' })
@@ -198,9 +215,12 @@ function doSave() {
               <legend>额外搜索目录</legend>
               <div class="hint top">开始菜单与桌面永远在搜索范围内，这里只加「额外目录」（比如软件安装目录），递归扫描其中的可执行文件。</div>
               <div class="dirlist">
-                <div v-for="(d, i) in p.launcherDirs" :key="d" class="dirrow">
-                  <span class="dirpath" :title="d">{{ d }}</span>
-                  <button class="del" @click="removeDir(i)">移除</button>
+                <div v-for="(d, i) in p.launcherDirs" :key="d.path" class="dirrow">
+                  <div class="dirtop">
+                    <span class="dirpath" :title="d.path">{{ d.path }}</span>
+                    <button class="del" @click="removeDir(i)">移除</button>
+                  </div>
+                  <input class="dirext" v-model="dirExtsText[d.path.toLowerCase()]" placeholder="该目录额外后缀，叠加在全局后缀之上（留空即只用全局）" />
                 </div>
                 <div v-if="!p.launcherDirs.length" class="hint top">还没有额外目录。</div>
               </div>
@@ -210,7 +230,7 @@ function doSave() {
             <fieldset>
               <legend>文件类型（后缀）</legend>
               <input v-model="extsText" placeholder="exe, lnk, bat, ps1, com" />
-              <div class="hint">逗号或空格分隔，不带点；只对上面的额外目录生效（开始菜单照常只认 .lnk）。整列清空保存会恢复出厂的 exe, lnk, bat, ps1, com。</div>
+              <div class="hint">逗号或空格分隔，不带点；只对上面的额外目录生效（开始菜单照常只认 .lnk）。每个目录还能在行内填专属后缀，它<b>叠加</b>在这里的全局后缀之上（并集）。整列清空保存会恢复出厂的 exe, lnk, bat, ps1, com。</div>
             </fieldset>
             <fieldset>
               <legend>呼出</legend>
@@ -369,8 +389,10 @@ legend { color: #6a7180; font-size: 12px; padding: 0 6px; }
 button.mini { margin-top: 10px; padding: 4px 12px; font-size: 12px; }
 .row2 input.port { flex: 0 0 84px; width: 84px; }
 .dirlist { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto; }
-.dirrow { display: flex; align-items: center; gap: 8px; background: #1b1d22; border: 1px solid #3d424b; border-radius: 5px; padding: 5px 8px; }
+.dirrow { display: flex; flex-direction: column; gap: 5px; background: #1b1d22; border: 1px solid #3d424b; border-radius: 5px; padding: 6px 8px; }
+.dirtop { display: flex; align-items: center; gap: 8px; }
 .dirpath { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #d5d9e0; font-size: 13px; }
+.dirext { font-size: 12px; background: #14161a; }
 button.del { flex: none; padding: 2px 10px; font-size: 12px; color: #e07171; }
 .foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid #33373f; flex: none; }
 button { background: #2f333b; color: #d5d9e0; border: 1px solid #3d424b; border-radius: 5px; padding: 6px 16px; cursor: pointer; font-size: 13px; }

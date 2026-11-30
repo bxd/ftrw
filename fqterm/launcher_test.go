@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -193,12 +194,21 @@ func TestPinyinFaces(t *testing.T) {
 // 「一个后缀都不搜」不是能成立的状态。
 func TestNormalizePreferencesLauncherFields(t *testing.T) {
 	p := Preferences{
-		LauncherDirs: []string{"  C:\\Apps  ", "C:\\Tools", "", "C:\\Apps"},
+		LauncherDirs: []LauncherDir{
+			{Path: "  C:\\Apps  ", Exts: []string{" ZIP ", "zip", ""}},
+			{Path: "C:\\Tools"},
+			{Path: ""},
+			{Path: "C:\\Apps"},
+		},
 		LauncherExts: []string{" EXE ", "bat", "", "exe"},
 	}
 	got := normalizePreferences(p)
-	if len(got.LauncherDirs) != 2 || got.LauncherDirs[0] != `C:\Apps` || got.LauncherDirs[1] != `C:\Tools` {
+	if len(got.LauncherDirs) != 2 || got.LauncherDirs[0].Path != `C:\Apps` || got.LauncherDirs[1].Path != `C:\Tools` {
 		t.Errorf("目录归一失败：%q", got.LauncherDirs)
+	}
+	// 专属后缀也走小写去重、丢空项；无专属的条目保持 nil。
+	if len(got.LauncherDirs[0].Exts) != 1 || got.LauncherDirs[0].Exts[0] != "zip" {
+		t.Errorf("专属后缀归一失败：%q", got.LauncherDirs[0].Exts)
 	}
 	if len(got.LauncherExts) != 2 || got.LauncherExts[0] != "exe" || got.LauncherExts[1] != "bat" {
 		t.Errorf("后缀归一失败：%q", got.LauncherExts)
@@ -209,6 +219,26 @@ func TestNormalizePreferencesLauncherFields(t *testing.T) {
 		if strings.Join(g.LauncherExts, ",") != strings.Join(defaultLauncherExts, ",") {
 			t.Errorf("空后缀列应回出厂：%q", g.LauncherExts)
 		}
+	}
+}
+
+// TestLauncherDirUnmarshalLegacy 验旧 prefs.json 兼容：launcherDirs 既可是旧的
+// 纯字符串数组（解成 Exts 为空的条目），也可是新的 {path,exts} 对象数组。
+func TestLauncherDirUnmarshalLegacy(t *testing.T) {
+	var legacy Preferences
+	if err := json.Unmarshal([]byte(`{"launcherDirs":["C:\\Apps","D:\\Tools"]}`), &legacy); err != nil {
+		t.Fatalf("旧字符串数组解码失败：%v", err)
+	}
+	if len(legacy.LauncherDirs) != 2 || legacy.LauncherDirs[0].Path != `C:\Apps` || legacy.LauncherDirs[0].Exts != nil {
+		t.Errorf("旧格式应解成无专属后缀的条目：%+v", legacy.LauncherDirs)
+	}
+
+	var modern Preferences
+	if err := json.Unmarshal([]byte(`{"launcherDirs":[{"path":"C:\\Apps","exts":["zip","txt"]},{"path":"D:\\Tools"}]}`), &modern); err != nil {
+		t.Fatalf("新对象数组解码失败：%v", err)
+	}
+	if len(modern.LauncherDirs) != 2 || len(modern.LauncherDirs[0].Exts) != 2 || modern.LauncherDirs[0].Exts[0] != "zip" {
+		t.Errorf("新格式应携带专属后缀：%+v", modern.LauncherDirs)
 	}
 }
 
@@ -227,7 +257,7 @@ func TestScanDirFiles(t *testing.T) {
 	touch("$RECYCLE.BIN\\ghost.exe")
 
 	seen := map[string]bool{strings.ToLower(touch("dup.exe")): true}
-	got := scanDirFiles([]string{root, filepath.Join(root, "gone")}, []string{"exe", "bat"}, seen)
+	got := scanDirFiles([]LauncherDir{{Path: root}, {Path: filepath.Join(root, "gone")}}, []string{"exe", "bat"}, seen)
 
 	want := map[string]bool{
 		strings.ToLower(filepath.Join(root, "app.exe")):             true,
@@ -249,8 +279,39 @@ func TestScanDirFiles(t *testing.T) {
 	if got := scanDirFiles(nil, []string{"exe"}, map[string]bool{}); got != nil {
 		t.Errorf("空目录列表应空手：%+v", got)
 	}
-	if got := scanDirFiles([]string{root}, nil, map[string]bool{}); got != nil {
+	if got := scanDirFiles([]LauncherDir{{Path: root}}, nil, map[string]bool{}); got != nil {
 		t.Errorf("空后缀列表应空手：%+v", got)
+	}
+}
+
+// TestScanDirFilesPerDirExts 验目录专属后缀与全局后缀叠加（并集）：同一批文件，
+// 只对声明了专属后缀的目录放行额外类型，另一个目录仍只认全局。
+func TestScanDirFilesPerDirExts(t *testing.T) {
+	root := t.TempDir()
+	touch := func(s string) { p := filepath.Join(root, s); os.WriteFile(p, []byte("x"), 0o644) }
+	touch("app.exe")
+	touch("notes.txt")
+	touch("data.csv")
+
+	seen := map[string]bool{}
+	got := scanDirFiles([]LauncherDir{{Path: root, Exts: []string{"txt"}}}, []string{"exe"}, seen)
+
+	want := map[string]bool{
+		strings.ToLower(filepath.Join(root, "app.exe")):   true,
+		strings.ToLower(filepath.Join(root, "notes.txt")): true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("应收 app.exe 与 notes.txt（exe 全局 + txt 专属）：%+v", got)
+	}
+	for _, e := range got {
+		if !want[strings.ToLower(e.Path)] {
+			t.Errorf("意外条目：%+v", e)
+		}
+	}
+	// 专属后缀不该泄漏给别的目录：只搜 csv 目录（无专属）时不收 csv。
+	seen2 := map[string]bool{}
+	if g := scanDirFiles([]LauncherDir{{Path: root}}, []string{"exe"}, seen2); len(g) != 1 {
+		t.Errorf("无专属后缀时应只收全局 exe：%+v", g)
 	}
 }
 

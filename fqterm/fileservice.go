@@ -53,6 +53,51 @@ func (s *FileService) HomeDir() string {
 	return home
 }
 
+// perFileIconExts 是「图标随文件本体走」的那批扩展名：exe/lnk/dll 各自带着自己
+// 的图标，不能按扩展名共用一张；其余文档类型的图标由扩展名唯一决定，可共享缓存。
+var perFileIconExts = map[string]bool{
+	".exe": true, ".lnk": true, ".ico": true, ".dll": true,
+	".cpl": true, ".msc": true, ".scr": true, ".ocx": true, ".drv": true,
+}
+
+// fileIconKey 算一个条目的「图标身份」：目录共用一张；自带图标的文件按全路径各存；
+// 其余按扩展名共用。压缩包内的虚拟路径（含 "::"）磁盘上不存在，一律按扩展名走。
+func fileIconKey(path string, isDir bool) string {
+	if isDir {
+		return "__dir__"
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if perFileIconExts[ext] && !strings.Contains(path, "::") {
+		return "path:" + strings.ToLower(path)
+	}
+	return "ext:" + ext
+}
+
+var (
+	fileIconCacheMu sync.Mutex
+	fileIconCache   = map[string]string{}
+)
+
+// FileIcon 返回一个文件/目录条目的系统图标，编码成 data:image/png;base64 URL，
+// 供前端图标列直接当 <img src> 用。结果按 fileIconKey 缓存（同扩展名只提一次），
+// 取不到返空串（前端留占位），不当错误抛——列目录不该因为一个图标失败而中断。
+func (s *FileService) FileIcon(path string, isDir bool) (string, error) {
+	key := fileIconKey(path, isDir)
+	fileIconCacheMu.Lock()
+	if v, ok := fileIconCache[key]; ok {
+		fileIconCacheMu.Unlock()
+		return v, nil
+	}
+	fileIconCacheMu.Unlock()
+
+	url := fileIconDataURL(path, isDir, key) // 平台实现，失败返 ""
+
+	fileIconCacheMu.Lock()
+	fileIconCache[key] = url // 空串也缓存：坏路径不必每次都重试
+	fileIconCacheMu.Unlock()
+	return url, nil
+}
+
 // normalizeDir 把空路径兜底成用户主目录：文件管理器不该因为一个空串就报错开不了张。
 func normalizeDir(path string) string {
 	if strings.TrimSpace(path) == "" {

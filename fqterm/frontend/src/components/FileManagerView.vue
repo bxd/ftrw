@@ -24,7 +24,7 @@ interface Row {
   mtime: number
   isDir: boolean
   hidden: boolean
-  special?: 'up' | 'dot'
+  special?: 'up'
 }
 
 interface Pane {
@@ -195,17 +195,48 @@ async function loadPane(idx: number, path: string, keepName = '') {
   }
 }
 
-// 由 allRows + filter 派生当前可见的 rows：无过滤时带 . / .. 头，过滤时只留命中实体行。
+// 图标列：系统图标走后端 SHGetFileInfo 抠，回 base64 PNG data URL。一个目录动辄上千行，
+// 逐行去要会有大量重复——按「图标身份」去重：目录共用一张、exe/lnk 这类自带图标的按
+// 全路径各一张、其余按扩展名共用（与后端 fileIconKey 同口径）。iconCache 存 key→URL，
+// 命中或已在途就不再发；拿不到也写空串，避免坏路径反复重试。
+const perFileIconExts = new Set(['.exe', '.lnk', '.ico', '.dll', '.cpl', '.msc', '.scr', '.ocx', '.drv'])
+const iconCache = reactive<Record<string, string>>({})
+const iconPending = new Set<string>()
+
+function iconKey(row: Row): string {
+  if (row.isDir) return '__dir__'
+  const dot = row.name.lastIndexOf('.')
+  const ext = dot >= 0 ? row.name.slice(dot).toLowerCase() : ''
+  if (perFileIconExts.has(ext) && !row.path.includes('::')) return 'path:' + row.path.toLowerCase()
+  return 'ext:' + ext
+}
+
+function ensureIcon(row: Row) {
+  const k = iconKey(row)
+  if (k in iconCache || iconPending.has(k)) return
+  iconPending.add(k)
+  api.FileIcon(row.path, row.isDir)
+    .then((url) => { iconCache[k] = url || '' })
+    .catch(() => { iconCache[k] = '' })
+    .finally(() => iconPending.delete(k))
+}
+
+function ensureIcons(rows: Row[]) {
+  for (const r of rows) ensureIcon(r)
+}
+
+// 由 allRows + filter 派生当前可见的 rows：无过滤时带 .. 上级头（非根目录时），过滤时只留命中实体行。
 // rows 仍是唯一的光标/选择索引基准，所以下游 moveCursor/activate 等一律不必改。
 function applyFilter(pane: Pane) {
   if (pane.filter) {
     pane.rows = pane.allRows.filter((r) => nameMatches(r.name, pane.filter))
   } else {
-    const head: Row[] = [{ name: '.', path: pane.path, size: 0, mtime: 0, isDir: true, hidden: false, special: 'dot' }]
+    const head: Row[] = []
     if (!atRoot(pane.path)) head.push({ name: '..', path: parentOf(pane.path), size: 0, mtime: 0, isDir: true, hidden: false, special: 'up' })
     pane.rows = [...head, ...pane.allRows]
   }
   if (pane.cursor >= pane.rows.length) pane.cursor = Math.max(0, pane.rows.length - 1)
+  ensureIcons(pane.rows) // 图标列：可见行去重后按需向后端要
 }
 
 // 敲字母过滤：改串后重派 rows，光标归到首个命中项。
@@ -454,7 +485,6 @@ function selectAll() {
 function activate(row: Row | null) {
   if (!row) return
   if (row.special === 'up') { void loadPane(active.value, row.path, ''); return }
-  if (row.special === 'dot') { void reloadActive(); return }
   if (row.isDir) { void loadPane(active.value, row.path, ''); return }
   // 压缩包：Enter 不交系统打开，而是进包根（虚拟路径，后端 ListDir 认 "::"）。
   if (/\.(zip|7z|rar|tar|tgz|tbz2|tar\.gz|tar\.bz2)$/i.test(row.name)) {
@@ -1271,6 +1301,7 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="pane.filter" class="filterbar">过滤：{{ pane.filter }}<span class="fhint">（Esc 清除 · Backspace 删字）</span></div>
         <div class="thead">
+          <span class="c-icon"></span>
           <span class="c-name" :class="{ sorted: pane.sortKey === 'name' }" @click="sortKeyBy(idx, 'name')">名称</span>
           <span class="c-type" :class="{ sorted: pane.sortKey === 'ext' }" @click="sortKeyBy(idx, 'ext')">类型</span>
           <span class="c-size" :class="{ sorted: pane.sortKey === 'size' }" @click="sortKeyBy(idx, 'size')">大小</span>
@@ -1289,13 +1320,14 @@ onBeforeUnmount(() => {
             @dblclick="activate(row)"
             @contextmenu.prevent="onRowContext(idx, ri, $event)"
           >
+            <span class="c-icon"><img v-if="iconCache[iconKey(row)]" :src="iconCache[iconKey(row)]" alt="" draggable="false" /></span>
             <span class="c-name">{{ row.name }}</span>
             <span class="c-type">{{ rowType(row) }}</span>
             <span class="c-size">{{ fmtSize(row) }}</span>
             <span class="c-date">{{ fmtDate(row) }}</span>
           </div>
           <div v-if="!pane.loading && pane.filter && !pane.rows.length" class="row-empty">（无匹配项）</div>
-          <div v-else-if="!pane.loading && !pane.filter && pane.rows.length <= 2" class="row-empty">（空目录）</div>
+          <div v-else-if="!pane.loading && !pane.filter && pane.rows.length <= 1" class="row-empty">（空目录）</div>
         </div>
         <!-- Ctrl+Q 预览层：只盖在非活动栏（另一侧） -->
         <div v-if="previewOn && idx === other" class="preview-layer" @click="root?.focus()">
@@ -1493,6 +1525,9 @@ onBeforeUnmount(() => {
 .thead span.sorted { color: #6ea8fe; }
 .rows { flex: 1; overflow-y: auto; }
 .row { display: flex; padding: 1px 0; cursor: default; white-space: nowrap; user-select: none; }
+.row .c-icon, .thead .c-icon { flex: 0 0 24px; width: 24px; display: flex; align-items: center; justify-content: center; padding: 0; }
+.thead .c-icon { cursor: default; }
+.c-icon img { width: 16px; height: 16px; display: block; pointer-events: none; }
 .row .c-name, .thead .c-name { flex: 1 1 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 1px 6px; }
 .row .c-type, .thead .c-type { flex: 0 0 12%; padding: 1px 6px; color: #8a919e; }
 .row .c-size, .thead .c-size { flex: 0 0 16%; text-align: right; padding: 1px 6px; color: #b5bac4; }

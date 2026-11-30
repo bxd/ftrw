@@ -106,37 +106,63 @@ const (
 // scanDirFiles 按后缀递归收用户指定目录里的可执行文件。seen 是已收录的全路径集
 // （小写），命中则跳过 —— 开始菜单的 .lnk 指到安装目录时，同一个 exe 不列两遍。
 // 不存在的目录静默跳过：用户卸了软件、改了盘符，不该让索引报错。
-func scanDirFiles(dirs, exts []string, seen map[string]bool) []LauncherEntry {
-	if len(dirs) == 0 || len(exts) == 0 {
+// 每个目录的有效后缀 = 全局 globalExts ∪ 该目录专属 d.Exts（叠加），专属为空即只用全局。
+func scanDirFiles(dirs []LauncherDir, globalExts []string, seen map[string]bool) []LauncherEntry {
+	if len(dirs) == 0 {
 		return nil
 	}
-	want := make(map[string]bool, len(exts))
-	for _, ex := range exts {
-		if ex = strings.ToLower(strings.Trim(ex, ".")); ex != "" {
-			want[ex] = true
-		}
-	}
-	st := dirScanState{want: want, seen: seen}
-	for _, dir := range dirs {
+	globalWant := extSet(globalExts)
+	st := dirScanState{seen: seen}
+	for _, d := range dirs {
 		if len(st.out) >= dirScanMaxTotal {
 			log.Printf("启动器目录扫描达到上限 %d 条，后面的目录不再扫", dirScanMaxTotal)
 			break
 		}
-		st.walk(dir, 0)
+		want := globalWant
+		if extra := extSet(d.Exts); len(extra) > 0 {
+			want = mergeExtSets(globalWant, extra)
+		}
+		if len(want) == 0 {
+			continue // 全局与专属都空：这个目录没东西可搜
+		}
+		st.walk(d.Path, 0, want)
 	}
 	return st.out
 }
 
+// extSet 把后缀列表规整成小写集合：剪前导/尾随点、剪空白、丢空项。
+func extSet(exts []string) map[string]bool {
+	out := make(map[string]bool, len(exts))
+	for _, ex := range exts {
+		if ex = strings.ToLower(strings.Trim(ex, ".")); ex != "" {
+			out[ex] = true
+		}
+	}
+	return out
+}
+
+// mergeExtSets 返回 a ∪ b 的新集合，不改动入参（globalWant 会被多个目录共用）。
+func mergeExtSets(a, b map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(a)+len(b))
+	for k := range a {
+		out[k] = true
+	}
+	for k := range b {
+		out[k] = true
+	}
+	return out
+}
+
 type dirScanState struct {
-	want map[string]bool
 	seen map[string]bool
 	out  []LauncherEntry
 }
 
 // walk 扫单个目录并递归子目录。三个闸门各自独立：深度超了不往下走，
 // 单目录项数超了后半截不翻，总收录数超了直接停。软链/重解析目录不特别
-// 处理 —— 深度上限已经封死了环路与超深嵌套。
-func (st *dirScanState) walk(dir string, depth int) {
+// 处理 —— 深度上限已经封死了环路与超深嵌套。want 是当前目录的有效后缀集，
+// 递归时原样下传（同一目录树共用一张）。
+func (st *dirScanState) walk(dir string, depth int, want map[string]bool) {
 	list, err := os.ReadDir(dir)
 	if err != nil {
 		return // 进不去/已不存在：静默跳过
@@ -155,12 +181,12 @@ func (st *dirScanState) walk(dir string, depth int) {
 				continue
 			}
 			if depth < dirScanMaxDepth {
-				st.walk(path, depth+1)
+				st.walk(path, depth+1, want)
 			}
 			continue
 		}
 		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
-		if !st.want[ext] {
+		if !want[ext] {
 			continue
 		}
 		key := strings.ToLower(path)

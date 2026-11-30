@@ -98,8 +98,16 @@ export interface Preferences {
   proxyPass: string
   // 启动器搜索范围：开始菜单与桌面永远在搜，launcherDirs 只填额外目录；
   // launcherExts 出厂 exe/lnk/bat/ps1/com，整列清空后端会退回出厂值。
-  launcherDirs: string[]
+  // 每个目录条目还能带自己的专属后缀 exts：扫它时有效后缀 = 全局 launcherExts ∪ exts（叠加）。
+  launcherDirs: LauncherDir[]
   launcherExts: string[]
+}
+
+// LauncherDir 是一个额外搜索目录条目。旧 prefs.json 里是纯字符串，后端解码时
+// 会补成 exts 为空的条目；前端初始化也要容忍字符串元素（见 PrefsDialog.vue）。
+export interface LauncherDir {
+  path: string
+  exts?: string[]
 }
 
 // 一份代理设置（与后端 ProxyConfig 同形）。测试连通时传的是界面上还没存盘的那一份。
@@ -457,6 +465,8 @@ export interface ShellMenuResult {
 export const FileHome = (): Promise<string> => Call.ByName(`${fil}.HomeDir`)
 export const FileDrives = (): Promise<DriveInfo[]> => Call.ByName(`${fil}.ListDrives`)
 export const FileListDir = (path: string): Promise<FileEntry[]> => Call.ByName(`${fil}.ListDir`, path)
+// 一个条目的系统图标，回 data:image/png;base64 URL（后端按扩展名/路径缓存）；取不到回空串。
+export const FileIcon = (path: string, isDir: boolean): Promise<string> => Call.ByName(`${fil}.FileIcon`, path, isDir)
 export const FileWatchDir = (path: string): Promise<void> => Call.ByName(`${fil}.WatchDir`, path)
 export const FileUnwatchDir = (path: string): Promise<void> => Call.ByName(`${fil}.UnwatchDir`, path)
 export const FileStat = (path: string): Promise<FileEntry> => Call.ByName(`${fil}.FileStat`, path)

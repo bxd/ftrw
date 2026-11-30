@@ -338,13 +338,34 @@ func normalizePreferences(p Preferences) Preferences {
 	// 启动器搜索范围：剪空白、去重；后缀列表整列被剪空时退回出厂值。
 	// 「一个后缀都不搜」不是能成立的状态（那等于把功能弄坏了），想只搜开始菜单
 	// 把目录清空就行；旧 prefs.json 没这个键（解码后 nil）也从这里拿到出厂后缀。
-	p.LauncherDirs = normalizeLauncherList(p.LauncherDirs, false)
+	p.LauncherDirs = normalizeLauncherDirs(p.LauncherDirs)
 	if ex := normalizeLauncherList(p.LauncherExts, true); len(ex) > 0 {
 		p.LauncherExts = ex
 	} else {
 		p.LauncherExts = defaultLauncherExts
 	}
 	return p
+}
+
+// normalizeLauncherDirs 逐条剪路径空白、按小写去重，并对每条专属后缀复用
+// normalizeLauncherList（小写去重、丢空项）。专属后缀为空是合法的：那意味着
+// 该目录只沿用全局 LauncherExts。
+func normalizeLauncherDirs(dirs []LauncherDir) []LauncherDir {
+	out := make([]LauncherDir, 0, len(dirs))
+	seen := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		path := strings.TrimSpace(d.Path)
+		if path == "" {
+			continue
+		}
+		key := strings.ToLower(path)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, LauncherDir{Path: path, Exts: normalizeLauncherList(d.Exts, true)})
+	}
+	return out
 }
 
 // normalizeLauncherList 逐项剪空白、小写（withLower 时）、丢弃空项并按小写去重。

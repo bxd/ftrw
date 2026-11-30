@@ -141,8 +141,32 @@ type Preferences struct {
 	// 启动器搜索范围（launcher 分支）：开始菜单与桌面永远在搜，这里只填「额外目录」。
 	// LauncherExts 出厂 exe,lnk,bat,ps1,com，用户可增减；目录或后缀改动在偏好保存后
 	// 立即重建索引（见 main.go 的 OnPrefsChanged 接线）。
-	LauncherDirs []string `json:"launcherDirs"`
-	LauncherExts []string `json:"launcherExts"`
+	// 每个额外目录还能带自己的专属后缀 Exts：扫这个目录时的有效后缀 = 全局
+	// LauncherExts ∪ 目录 Exts（叠加），专属为空就只用全局。
+	LauncherDirs []LauncherDir `json:"launcherDirs"`
+	LauncherExts []string      `json:"launcherExts"`
+}
+
+// LauncherDir 是一个额外搜索目录条目。旧 prefs.json 里 launcherDirs 是字符串数组，
+// 自定义 UnmarshalJSON 让纯字符串也能解成 Exts 为空的条目，平滑升级。
+type LauncherDir struct {
+	Path string   `json:"path"`
+	Exts []string `json:"exts,omitempty"`
+}
+
+func (d *LauncherDir) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		d.Path, d.Exts = s, nil
+		return nil
+	}
+	type plain LauncherDir
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*d = LauncherDir(p)
+	return nil
 }
 
 // defaultLauncherExts 是启动器文件搜索的出厂后缀。lnk 也列其中：用户把软件安装
