@@ -327,6 +327,14 @@ func DefaultKeymap() KeymapConfig {
 			Enabled: true,
 			Note:    "打开下载管理器（按自动下载目录预览或删除）",
 		},
+		// 手动新增文件管理器收藏项（h = hotlist）。与 files.edit-path / files.copy-path
+		// 同一套广播模式：命令住在 App 侧，对话框状态住在 FileManagerView 里。
+		{
+			Keys:    "M-z h",
+			Command: "files.fav-add",
+			Enabled: true,
+			Note:    "手动新增文件管理器收藏项（填名字与路径）",
+		},
 		// 编辑文件管理器活动栏的路径（d = directory）。只在有可见文件管理器标签时生效，
 		// 落在终端标签上时命令自己回一句提示。键位与已占用的 p/f/k/s/r/m/l/v/i/t/e 都不撞。
 		{

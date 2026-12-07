@@ -555,6 +555,17 @@ registerCommand({
   },
 })
 
+// 手动新增收藏项：同样是广播模式（收藏区与对话框状态都在 FileManagerView 里）。
+registerCommand({
+  id: 'files.fav-add',
+  title: '文件管理器：手动新增收藏项',
+  description: '默认序列 M-z h（Alt+Z 后再按 H）；弹框填名字与路径，也可以把行拖到收藏区、或在收藏区空白处右键',
+  handler: () => {
+    if (tabs.value[active.value]?.kind !== 'files') { showEcho('当前标签不是文件管理器（先 M-x e 开一个）', 'info'); return }
+    window.dispatchEvent(new CustomEvent('ftrw:fm-fav-add'))
+  },
+})
+
 // 终端复制/粘贴：所有终端标签（本机 shell / SSH / Telnet）都生效，activeTerm() 把
 // 文件管理器标签与未连线的标签挡在外面。键位不用 Ctrl+Shift+C/V：序列引擎对字母
 // 做大小写折叠，C-S-c 与 C-c 归一后是同一个键，而 Ctrl+C 是 shell 的中断键不能占；

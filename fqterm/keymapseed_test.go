@@ -337,3 +337,33 @@ func TestDefaultKeymapSeedsCopyPath(t *testing.T) {
 		t.Fatalf("Seeded 台账缺 files.copy-path：%v", km.Seeded)
 	}
 }
+
+func TestDefaultKeymapSeedsFavAdd(t *testing.T) {
+	// 文件管理器“手动新增收藏项”出厂绑定 M-z h，同样要开箱即用且进补种台账；
+	// 撞键由 TestDefaultKeymapHasNoDuplicateKeys 统一拦。
+	km := DefaultKeymap()
+	var hit *KeyBinding
+	for i := range km.Bindings {
+		if km.Bindings[i].Command == "files.fav-add" {
+			hit = &km.Bindings[i]
+		}
+	}
+	if hit == nil {
+		t.Fatal("出厂绑定里没有 files.fav-add")
+	}
+	if hit.Keys != "M-z h" {
+		t.Fatalf("新增收藏出厂键为 %q, want %q", hit.Keys, "M-z h")
+	}
+	if !hit.Enabled {
+		t.Fatal("新增收藏出厂绑定默认是停用的")
+	}
+	found := false
+	for _, id := range km.Seeded {
+		if id == "files.fav-add" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Seeded 台账缺 files.fav-add：%v", km.Seeded)
+	}
+}

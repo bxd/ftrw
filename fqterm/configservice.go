@@ -193,6 +193,44 @@ func (cs *ConfigService) SetFMState(st FMState) error {
 	return cs.store.SaveFMState()
 }
 
+// GetFMFavs 回文件管理器收藏列表。收藏是全局的一份，所有文件管理器标签共用。
+// 契约：永远回数组不回 null——nil slice 会被 JSON 序列化成 null，前端拿 null
+// 渲染 .length 直接抛错、整个文件管理器子树被卸载（与 Conflicts 同一个坑）。
+func (cs *ConfigService) GetFMFavs() []FMFav {
+	cs.store.mu.RLock()
+	defer cs.store.mu.RUnlock()
+	out := make([]FMFav, len(cs.store.FMFavs))
+	copy(out, cs.store.FMFavs)
+	return out
+}
+
+// SetFMFavs 落盘文件管理器收藏。名字/路径去首尾空白，空路径丢弃，路径重复（大小写
+// 不敏感）只留第一条；名字留空时回退成路径末段，保证收藏区不会出现空按钮。
+func (cs *ConfigService) SetFMFavs(list []FMFav) error {
+	out := make([]FMFav, 0, len(list))
+	seen := make(map[string]bool, len(list))
+	for _, f := range list {
+		path := strings.TrimSpace(f.Path)
+		if path == "" {
+			continue
+		}
+		key := strings.ToLower(path)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		name := strings.TrimSpace(f.Name)
+		if name == "" {
+			name = filepath.Base(path)
+		}
+		out = append(out, FMFav{Name: name, Path: path, IsDir: f.IsDir})
+	}
+	cs.store.mu.Lock()
+	cs.store.FMFavs = out
+	cs.store.mu.Unlock()
+	return cs.store.SaveFMFavs()
+}
+
 // ListEditorDrafts 返回按最近修改时间倒序排列的本地文章草稿。
 func (cs *ConfigService) ListEditorDrafts() []EditorDraft {
 	cs.store.mu.RLock()

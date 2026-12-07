@@ -4,7 +4,7 @@
 // 形状照 TC：上方驱动器栏，中间两栏并列、各带路径行 + 可排序表头 + 列表，
 // Tab 切栏（活动蓝框 / 非活动橙框），底部状态行。键盘是全功能主路：
 // 方向键移动、Enter 打开/进入、Backspace 回上级、Insert 多选、F5 复制 / F6 移动 /
-// F7 新建目录 / F8 删除 / F2 重命名 / F3·Space 预览。
+// F7 新建目录 / F8 删除 / F2 重命名 / F3·Space 预览；Ctrl+C / Ctrl+V 在栏内复制文件或目录。
 //
 // 与 App.vue 的 M-x 键序列框架共存：裸方向键/Tab/Enter/Fn/Insert/Backspace 都不在
 // 出厂序列里（那些要 M-x 前缀或 Shift+方向），keyseq 判 pass 放行到这里；输入浮层聚焦
@@ -54,6 +54,14 @@ let acBase = ''
 let acCache: { name: string; isDir: boolean }[] = []
 const drives = ref<api.DriveInfo[]>([])
 const status = ref('')
+/* ---------- 收藏区（全局一份，所有文件管理器标签共用） ---------- */
+const favs = ref<api.FMFav[]>([])
+const favZone = ref<HTMLDivElement | HTMLDivElement[] | null>(null) // 收藏区容器：拖放命中判定 + 空白处右键
+const favHover = ref(false)                     // 内部拖拽正悬在收藏区上
+const favMenu = reactive({ show: false, x: 0, y: 0, index: -1 })
+// 新增 / 改名共用的对话框：index = -1 是新增，>= 0 是改第几条。
+const favDlg = reactive({ show: false, index: -1, name: '', path: '' })
+const favNameInput = ref<HTMLInputElement | null>(null)
 const plugins = ref<api.PluginTool[]>([])
 const pluginsDir = ref('')
 const menuOpen = ref(false)
@@ -353,11 +361,16 @@ function rowClick(idx: number, ri: number, e?: MouseEvent) {
 }
 
 /* ---------- 出站拖拽（行拖给 Explorer 等外部应用） ---------- */
-// 左键按住行 + 移动超阈 → 交后端 OLE DoDragDrop（CF_HDROP）。
-// 拖拽期间 OLE 接管鼠标；结束后吞一次 click，避免扰选区。
+// 左键按住行 + 移动超阈 → 进入「内部拖拽」：鼠标还在文件管理器里时由组件自己跟，
+// 这样才能落到收藏区（OLE 一启动鼠标就被系统接管，组件内再也收不到事件）。
+// 鼠标移出文件管理器边界才交后端 OLE DoDragDrop（CF_HDROP）拖给外部应用。
+// 结束后吞一次 click，避免扰选区。
 let dragCand: { idx: number; ri: number; x: number; y: number } | null = null
 let dragBusy = false
 let swallowClick = false
+interface DragItem { path: string; name: string; isDir: boolean }
+let innerDrag: { items: DragItem[] } | null = null
+const dragGhost = reactive({ show: false, x: 0, y: 0, label: '' })
 
 function rowMouseDown(idx: number, ri: number, e: MouseEvent) {
   if (e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey) return
@@ -366,29 +379,27 @@ function rowMouseDown(idx: number, ri: number, e: MouseEvent) {
   dragCand = { idx, ri, x: e.clientX, y: e.clientY }
 }
 
-function onWinMouseMove(e: MouseEvent) {
-  if (!dragCand || dragBusy) return
-  if (Math.abs(e.clientX - dragCand.x) < 6 && Math.abs(e.clientY - dragCand.y) < 6) return
-  const { idx, ri } = dragCand
-  dragCand = null
-  const pane = panes[idx]
-  const r = pane.rows[ri]
-  if (!r || r.special) return
-  let paths: string[]
-  if (pane.sel.has(r.path) && pane.sel.size > 0) {
-    // 拖已选中的行 → 拖整个选区；否则只拖这行并选中它。
-    paths = pane.rows.filter((x) => !x.special && pane.sel.has(x.path)).map((x) => x.path)
-  } else {
-    paths = [r.path]
-    pane.sel = new Set([r.path])
-    pane.cursor = ri
-    pane.anchor = ri
-  }
-  if (idx !== active.value) switchPaneTo(idx)
+function inRect(el: HTMLElement | null, x: number, y: number): boolean {
+  if (!el) return false
+  const r = el.getBoundingClientRect()
+  return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+// 收藏区在 <template v-for> 里，编译器给它的 ref 打了 ref_for（产物里是
+// ref_for:!0），运行时拿到的是数组——vue-tsc 不感知 ref_for，类型看着仍是单个元素，
+// 直接 .getBoundingClientRect() 会抛 TypeError，把 mousemove/mouseup 的后半截全吞掉。
+// 这里统一取第一个。
+function favZoneEl(): HTMLElement | null {
+  const v = favZone.value
+  if (Array.isArray(v)) return v[0] ?? null
+  return v ?? null
+}
+
+function startOleDrag(items: DragItem[]) {
   dragBusy = true
   swallowClick = true
   void api
-    .FileDragPaths(paths)
+    .FileDragPaths(items.map((i) => i.path))
     .catch((err) => {
       status.value = String(err?.message || err)
     })
@@ -400,8 +411,61 @@ function onWinMouseMove(e: MouseEvent) {
     })
 }
 
-function onWinMouseUp() {
+function onWinMouseMove(e: MouseEvent) {
+  if (innerDrag) {
+    dragGhost.x = e.clientX
+    dragGhost.y = e.clientY
+    favHover.value = inRect(favZoneEl(), e.clientX, e.clientY)
+    if (!inRect(root.value, e.clientX, e.clientY)) {
+      // 拖出文件管理器 → 交给后端 OLE（只有外部应用那一侧才接得住）。
+      const items = innerDrag.items
+      innerDrag = null
+      dragGhost.show = false
+      favHover.value = false
+      startOleDrag(items)
+    }
+    return
+  }
+  if (!dragCand || dragBusy) return
+  if (Math.abs(e.clientX - dragCand.x) < 6 && Math.abs(e.clientY - dragCand.y) < 6) return
+  const { idx, ri } = dragCand
   dragCand = null
+  const pane = panes[idx]
+  const r = pane.rows[ri]
+  if (!r || r.special) return
+  let items: DragItem[]
+  if (pane.sel.has(r.path) && pane.sel.size > 0) {
+    // 拖已选中的行 → 拖整个选区；否则只拖这行并选中它。
+    items = pane.rows.filter((x) => !x.special && pane.sel.has(x.path)).map((x) => ({ path: x.path, name: x.name, isDir: x.isDir }))
+  } else {
+    items = [{ path: r.path, name: r.name, isDir: r.isDir }]
+    pane.sel = new Set([r.path])
+    pane.cursor = ri
+    pane.anchor = ri
+  }
+  if (idx !== active.value) switchPaneTo(idx)
+  swallowClick = true
+  innerDrag = { items }
+  dragGhost.show = true
+  dragGhost.x = e.clientX
+  dragGhost.y = e.clientY
+  dragGhost.label = items.length > 1 ? `${items.length} 项` : items[0].name
+  favHover.value = inRect(favZoneEl(), e.clientX, e.clientY)
+}
+
+function onWinMouseUp(e: MouseEvent) {
+  dragCand = null
+  if (!innerDrag) return
+  const items = innerDrag.items
+  // 先收尾再判命中：命中判定万一出错，也不能把 ghost 和 innerDrag 留在屏幕上
+  // （上一次就是因为先算 hit 抛错，才出现“拖过去没反应 + 残影”）。
+  innerDrag = null
+  dragGhost.show = false
+  favHover.value = false
+  if (inRect(favZoneEl(), e.clientX, e.clientY)) void addFavsByDrop(items)
+  setTimeout(() => {
+    swallowClick = false
+  }, 0)
 }
 
 // 隐藏档切换：连带动作放进脚本，模板里只留一个调用。
@@ -513,20 +577,49 @@ function switchPane() {
 
 /* ---------- 文件操作 ---------- */
 
-// Ctrl+C 写标准文件列表（CF_HDROP），不是复制路径文本；编辑器 Ctrl+V 会直接收成附件。
+// 文件管理器内部剪贴板：Ctrl+C 把选区（文件 + 目录）存在这里，Ctrl+V 再复制到活动栏
+// 当前目录。与系统剪贴板分工：内部剪贴板只在本组件内有效、能带目录；系统剪贴板
+// （CF_HDROP）仍只在全是文件时写，供编辑器 Ctrl+V 收成附件。
+const fmClip = ref<string[]>([])
+
+// Ctrl+C：① 存进内部剪贴板（文件、目录都行）；② 全是文件时另写系统剪贴板（CF_HDROP），
+// 编辑器 Ctrl+V 可直接收成附件。带目录时跳过系统剪贴板——附件流程只认文件。
 async function copySelectedFiles() {
   const pane = panes[active.value]
   const paths = selectedPaths(pane)
   if (!paths.length) { status.value = '当前没有可复制的文件'; return }
   const rows = pane.rows.filter((r) => !r.special && paths.includes(r.path))
-  if (rows.some((r) => r.isDir)) { status.value = 'Ctrl+C 只复制文件，不能复制目录'; return }
   if (rows.some((r) => r.path.includes('::'))) { status.value = '压缩包内的文件请先解压再复制'; return }
+  fmClip.value = paths
+  if (rows.some((r) => r.isDir)) {
+    status.value = `已复制 ${paths.length} 项到文件管理器剪贴板，切到目标栏 Ctrl+V 粘贴`
+    return
+  }
   try {
     await api.CopyFilesToClipboard(paths)
-    status.value = `已复制 ${paths.length} 个文件，可在编辑器 Ctrl+V 粘贴为附件`
+    status.value = `已复制 ${paths.length} 个文件；可在文件管理器 Ctrl+V 粘贴，或在编辑器 Ctrl+V 粘贴为附件`
   } catch (e: any) {
-    status.value = `复制文件失败：${e?.message || e}`
+    status.value = `已存入文件管理器剪贴板，但写系统剪贴板失败：${e?.message || e}`
   }
+}
+
+// Ctrl+V：把内部剪贴板里的项复制到活动栏当前目录。与 F5 同一条任务通道（同样预检冲突、
+// 同样弹确认框），区别只在于源是剪贴板、目标是活动栏自己而不是另一栏。
+async function pasteClipboard() {
+  if (!fmClip.value.length) { status.value = '剪贴板为空：先选中要复制的项按 Ctrl+C'; return }
+  const dst = panes[active.value].path
+  if (dst.includes('::')) { status.value = '不能粘贴进压缩包内，请先切到实体目录'; return }
+  // 目录拷进它自己或子目录会无限递归：后端会拦，这里先给明确提示，免得多弹一次确认。
+  const norm = (s: string) => s.toLowerCase().replace(/[\\/]+$/, '')
+  const ld = norm(dst)
+  for (const s of fmClip.value) {
+    const ls = norm(s)
+    if (ld === ls || ld.startsWith(ls + '\\') || ld.startsWith(ls + '/')) {
+      status.value = '不能把目录复制到它自己或它的子目录里'
+      return
+    }
+  }
+  await askOp('copy', fmClip.value, dst)
 }
 
 async function doCopy() {
@@ -539,9 +632,10 @@ async function doMove() {
 
 // 操作确认：先预检目标同名冲突（后端 Conflicts），再弹确认框；
 // 有冲突时列出名单、确认键变「覆盖并复制/移动」，无冲突才是普通确认。
-async function askOp(kind: 'copy' | 'move') {
-  const src = selectedPaths(panes[active.value])
-  const dst = panes[other.value].path
+// 不传参时就是 F5/F6 的老语义（活动栏选区 → 另一栏）；Ctrl+V 粘贴传自己的源与目标。
+async function askOp(kind: 'copy' | 'move', srcOverride?: string[], dstOverride?: string) {
+  const src = srcOverride ?? selectedPaths(panes[active.value])
+  const dst = dstOverride ?? panes[other.value].path
   if (!src.length) return
   let conflicts: string[] = []
   try { conflicts = (await api.FileConflicts(src, dst)) || [] } catch { /* 预检失败不拦操作，StartTask 还会再校验 */ }
@@ -579,6 +673,21 @@ const modalTask = computed(() => tasks.find((t) => t.id === modalTaskId.value) |
 let offTask: (() => void) | null = null
 const taskTimers = new Map<string, number>()
 
+// 后端 StartTask 是「先起 goroutine 再返回任务号」，小文件（乃至源不存在直接报错）会在前端
+// await 回来、把任务 push 进 tasks 之前就把终态帧发完；onTaskEvent 那时还找不到任务号，事件
+// 一丢界面就永远停在「准备中… / 0 B」。这里给尚未登记的任务号留个暂存池，push 时补放最新一帧。
+// 别的文件管理器标签发起的任务也会落进来，靠 TTL 顺手清掉，不攒成垃圾。
+const pendingTaskEvents = new Map<string, { snap: api.FileTask; at: number }>()
+const PENDING_TASK_TTL = 30000
+
+function stashTaskEvent(d: api.FileTask) {
+  const now = Date.now()
+  pendingTaskEvents.set(d.id, { snap: d, at: now })
+  for (const [id, e] of pendingTaskEvents) {
+    if (now - e.at > PENDING_TASK_TTL) pendingTaskEvents.delete(id)
+  }
+}
+
 const TASK_KIND_LABEL: Record<string, string> = { copy: '复制', move: '移动', delete: '永久删除', recycle: '删除' }
 
 function taskLabel(t: TaskView): string {
@@ -615,6 +724,12 @@ async function startFileTask(kind: string, src: string[], dst: string) {
     const id = await api.FileStartTask(kind, src, dst)
     tasks.push({ id, kind, state: 'running', items: src.length, dst, totalBytes: 0, doneBytes: 0, curName: '', error: '', paneIdx: active.value })
     modalTaskId.value = id
+    // 任务号回来之前后端可能已经把进度/终态帧发完了，补放暂存的那一帧（见 pendingTaskEvents）。
+    const stashed = pendingTaskEvents.get(id)
+    if (stashed) {
+      pendingTaskEvents.delete(id)
+      onTaskEvent(stashed.snap)
+    }
   } catch (e: any) { status.value = String(e?.message || e) }
 }
 
@@ -636,7 +751,7 @@ function scheduleTaskFade(id: string) {
 
 function onTaskEvent(d: api.FileTask) {
   const t = tasks.find((x) => x.id === d.id)
-  if (!t) return // 别的文件管理器标签发起的任务，不关本实例的事
+  if (!t) { stashTaskEvent(d); return } // 多半是本实例刚发起、任务号还没登记回来；先存着，别丢终态帧
   Object.assign(t, d)
   if (d.state === 'running') return
   // 终态：两栏都刷（拷贝/移动改两边，删除也可能两栏同目录）。
@@ -961,6 +1076,8 @@ function onKeydown(e: KeyboardEvent) {
   // Esc 逐级关浮层/菜单（输入框自己聚焦时已先一步消费，这里兜到 root 兼顾未聚焦的角落）。
   if (e.key === 'Escape') {
     if (input.show) { e.preventDefault(); closeInput(); return }
+    if (favDlg.show) { e.preventDefault(); closeFavDlg(); return }
+    if (favMenu.show) { e.preventDefault(); favMenu.show = false; return }
     if (viewer.show) { e.preventDefault(); viewer.show = false; root.value?.focus(); return }
     if (confirmOp.show) { e.preventDefault(); closeOp(); return }
     if (confirmDel.show) { e.preventDefault(); confirmDel.show = false; root.value?.focus(); return }
@@ -987,10 +1104,12 @@ function onKeydown(e: KeyboardEvent) {
     return
   }
   // 其余浮层 / 菜单在场时整体让路。
-  if (input.show || confirmDel.show || viewer.show || menuOpen.value) return
+  if (input.show || confirmDel.show || viewer.show || menuOpen.value || favDlg.show) return
   const pane = panes[active.value]
-  // Ctrl/⌘+C：复制活动栏选中的文件；未多选时就是当前高亮文件。
+  // Ctrl/⌘+C：复制活动栏选中的文件/目录进文件管理器剪贴板；未多选时就是当前高亮项。
   if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) { e.preventDefault(); void copySelectedFiles(); return }
+  // Ctrl/⌘+V：把剪贴板里的项复制到活动栏当前目录（跨栏也行，切栏即可）。
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'v' || e.key === 'V')) { e.preventDefault(); void pasteClipboard(); return }
   // Ctrl/⌘+Q：就地预览开关（出厂键表未绑、也非 WebView2 保留键，能落到这里）。
   if ((e.ctrlKey || e.metaKey) && (e.key === 'q' || e.key === 'Q')) { e.preventDefault(); togglePreview(); return }
   switch (e.key) {
@@ -1035,6 +1154,159 @@ async function onDrive(d: api.DriveInfo) {
 
 function refreshDrives() {
   api.FileDrives().then((v) => { drives.value = v }).catch(() => {})
+}
+
+/* ---------- 收藏区操作 ---------- */
+
+function pathKey(p: string): string {
+  return p.replace(/[\\/]+$/, '').toLowerCase()
+}
+
+function baseNameOf(p: string): string {
+  const q = p.replace(/[\\/]+$/, '')
+  const i = Math.max(q.lastIndexOf('\\'), q.lastIndexOf('/'))
+  return i >= 0 ? q.slice(i + 1) : q
+}
+
+function loadFavs() {
+  api.GetFMFavs().then((v) => { favs.value = v || [] }).catch(() => {})
+}
+
+// 收藏是全局的一份：落盘后广播一发，让其它（不可见的）文件管理器标签跟着刷新。
+async function saveFavs(next: api.FMFav[]) {
+  favs.value = next
+  try {
+    await api.SetFMFavs(next)
+    window.dispatchEvent(new CustomEvent('ftrw:fm-favs-changed'))
+  } catch (e: any) {
+    status.value = `保存收藏失败：${e?.message || e}`
+  }
+}
+
+function onFavsChangedEvent() {
+  loadFavs()
+}
+
+// 拖进收藏区：已收藏的路径跳过；压缩包内条目不收（包内路径不是实体目录）。
+async function addFavsByDrop(items: DragItem[]) {
+  const next = favs.value.map((f) => ({ ...f }))
+  const have = new Set(next.map((f) => pathKey(f.path)))
+  let added = 0
+  let dup = 0
+  let virtual = 0
+  for (const it of items) {
+    if (it.path.includes('::')) { virtual++; continue }
+    const k = pathKey(it.path)
+    if (have.has(k)) { dup++; continue }
+    have.add(k)
+    next.push({ name: it.name || baseNameOf(it.path), path: it.path, isDir: it.isDir })
+    added++
+  }
+  if (added) await saveFavs(next)
+  const parts: string[] = []
+  if (added) parts.push(`已收藏 ${added} 项`)
+  if (dup) parts.push(`${dup} 项已在收藏里`)
+  if (virtual) parts.push(`${virtual} 项在压缩包内、不能收藏`)
+  if (parts.length) status.value = parts.join('；')
+}
+
+// 点收藏项：在焦点栏打开。目录直接切过去；文件则打开它所在的目录并把光标/选区停在它上面。
+async function gotoFav(f: api.FMFav) {
+  favMenu.show = false
+  if (f.isDir) {
+    await loadPane(active.value, f.path, '')
+    root.value?.focus()
+    return
+  }
+  const q = f.path.replace(/[\\/]+$/, '')
+  const name = baseNameOf(q)
+  await loadPane(active.value, parentOf(q), name)
+  const pane = panes[active.value]
+  const ri = pane.rows.findIndex((r) => !r.special && r.name === name)
+  if (ri >= 0) {
+    pane.cursor = ri
+    pane.anchor = ri
+    pane.sel = new Set([pane.rows[ri].path])
+    scrollCursor()
+  }
+  root.value?.focus()
+}
+
+function askAddFav() {
+  favMenu.show = false
+  favDlg.index = -1
+  favDlg.name = ''
+  favDlg.path = panes[active.value].path || ''
+  favDlg.show = true
+  nextTick(() => favNameInput.value?.focus())
+}
+
+function askRenameFav(i: number) {
+  const f = favs.value[i]
+  favMenu.show = false
+  if (!f) return
+  favDlg.index = i
+  favDlg.name = f.name
+  favDlg.path = f.path
+  favDlg.show = true
+  nextTick(() => favNameInput.value?.select())
+}
+
+function closeFavDlg() {
+  favDlg.show = false
+  root.value?.focus()
+}
+
+async function commitFavDlg() {
+  const path = favDlg.path.trim()
+  const name = favDlg.name.trim()
+  if (!path) { status.value = '收藏路径不能为空'; return }
+  let isDir = false
+  try {
+    isDir = (await api.FileStat(path)).isDir
+  } catch (e: any) {
+    status.value = `路径不存在或不可访问：${path}`
+    return
+  }
+  const next = favs.value.map((f) => ({ ...f }))
+  if (favDlg.index >= 0) {
+    const old = next[favDlg.index]
+    if (old) { old.name = name || baseNameOf(path); old.path = path; old.isDir = isDir }
+  } else {
+    if (next.some((f) => pathKey(f.path) === pathKey(path))) {
+      status.value = '这个路径已经收藏过了'
+      closeFavDlg()
+      return
+    }
+    next.push({ name: name || baseNameOf(path), path, isDir })
+  }
+  await saveFavs(next)
+  closeFavDlg()
+}
+
+function onFavContext(i: number, e: MouseEvent) {
+  favMenu.index = i
+  favMenu.x = e.clientX
+  favMenu.y = e.clientY
+  favMenu.show = true
+}
+
+function onFavZoneContext(_e: MouseEvent) {
+  askAddFav()
+}
+
+function removeFav(i: number) {
+  favMenu.show = false
+  const f = favs.value[i]
+  if (!f) return
+  void saveFavs(favs.value.filter((_, k) => k !== i)).then(() => { status.value = `已删除收藏：${f.name}` })
+  root.value?.focus()
+}
+
+// M-z h 从 App.vue 广播过来：手动新增收藏项。与 onEditPathEvent 同一套可见性闸。
+function onFavAddEvent() {
+  if (!root.value || root.value.offsetParent === null) return
+  askAddFav()
 }
 
 /* ---------- 展示辅助 ---------- */
@@ -1211,11 +1483,14 @@ onMounted(async () => {
   window.addEventListener('ftrw:fm-edit-path', onEditPathEvent)
   window.addEventListener('ftrw:fm-copy-path', onCopyPathEvent)
   window.addEventListener('ftrw:fm-reveal', onRevealEvent)
+  window.addEventListener('ftrw:fm-fav-add', onFavAddEvent)
+  window.addEventListener('ftrw:fm-favs-changed', onFavsChangedEvent)
   offDirChanged = api.onFileManagerDirChanged(onDirChanged)
   offTask = api.onFileTask(onTaskEvent)
   window.addEventListener('mousemove', onWinMouseMove)
   window.addEventListener('mouseup', onWinMouseUp)
   refreshDrives()
+  loadFavs()
   void loadPlugins()
   let start = props.initialPath || ''
   // 会话还原：initialPanes 带上次两栏路径；缺哪栏用主目录补。
@@ -1245,10 +1520,13 @@ onBeforeUnmount(() => {
   window.removeEventListener('ftrw:fm-edit-path', onEditPathEvent)
   window.removeEventListener('ftrw:fm-copy-path', onCopyPathEvent)
   window.removeEventListener('ftrw:fm-reveal', onRevealEvent)
+  window.removeEventListener('ftrw:fm-fav-add', onFavAddEvent)
+  window.removeEventListener('ftrw:fm-favs-changed', onFavsChangedEvent)
   offDirChanged?.()
   offTask?.()
   for (const timer of taskTimers.values()) clearTimeout(timer)
   taskTimers.clear()
+  pendingTaskEvents.clear()
   for (const w of watched) if (w) void api.FileUnwatchDir(w)
   window.removeEventListener('mousemove', onWinMouseMove)
   window.removeEventListener('mouseup', onWinMouseUp)
@@ -1261,7 +1539,7 @@ onBeforeUnmount(() => {
     class="fm"
     tabindex="0"
     @keydown="onKeydown"
-    @click="root?.focus()"
+    @click="root?.focus(); favMenu.show = false"
   >
     <div class="panes">
       <!-- 两栏内容用同一模板片段渲染两次，中间夹竖排按钮列（原顶部驱动器条） -->
@@ -1376,6 +1654,26 @@ onBeforeUnmount(() => {
           :title="`${d.root}${d.label ? ' (' + d.label + ')' : ''}`"
           @click="onDrive(d)"
         >{{ driveLetter(d) }}<span v-if="d.label" class="dlabel"> {{ d.label }}</span></button>
+        <!-- 收藏区：拖行进来即收藏；点一下在焦点栏打开；右键项改名/删除，空白右键手动添加 -->
+        <div
+          ref="favZone"
+          class="favzone"
+          :class="{ hot: favHover }"
+          title="收藏区：把文件/目录拖进来收藏 · 点一下在当前栏打开 · 右键收藏项改名/删除 · 空白处右键或 Alt+Z H 手动添加"
+          @contextmenu.prevent="onFavZoneContext($event)"
+        >
+          <div class="favtitle">收藏</div>
+          <button
+            v-for="(f, fi) in favs"
+            :key="f.path"
+            class="dbtn fav"
+            :class="{ dir: f.isDir }"
+            :title="`${f.name}\n${f.path}\n左键：在当前栏打开 · 右键：改名 / 删除`"
+            @click="gotoFav(f)"
+            @contextmenu.prevent.stop="onFavContext(fi, $event)"
+          >{{ f.name }}</button>
+          <div v-if="!favs.length" class="favempty">拖进来<br />或右键添加</div>
+        </div>
         <span class="spacer"></span>
         <button class="dbtn" title="刷新盘符" @click="refreshDrives()">⟳ 盘符</button>
         <button class="dbtn" :class="{ on: panes[active].showHidden }" title="显示/隐藏隐藏文件" @click="toggleHidden()">隐藏档</button>
@@ -1400,8 +1698,59 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="foot">
-      <span class="hint">Tab 切栏 · Enter 打开 · F5 复制 / F6 移动 / F7 目录 · Del 回收站 / Shift+Del 永删 · F2 重命名 · F3 预览 · Insert 多选 · Shift+↑↓ / Shift+点击 连续多选 · Ctrl+点击 跳选 · Ctrl+C 复制文件 · Ctrl+Q 预览/退出 · 敲字母过滤（支持拼音）· 双击地址栏 / Alt+X d 改路径 · 行拖拽到外部应用</span>
+      <span class="hint">Tab 切栏 · Enter 打开 · F5 复制 / F6 移动 / F7 目录 · Del 回收站 / Shift+Del 永删 · F2 重命名 · F3 预览 · Insert 多选 · Shift+↑↓ / Shift+点击 连续多选 · Ctrl+点击 跳选 · Ctrl+C / Ctrl+V 复制文件或目录到当前栏 · Ctrl+Q 预览/退出 · 敲字母过滤（支持拼音）· 双击地址栏 / Alt+X d 改路径 · 行拖到收藏区收藏、拖出窗口给外部应用 · 收藏区空白右键 / Alt+Z H 手动加收藏 · 右键收藏项改名或删除</span>
       <span v-if="status" class="status">{{ status }}</span>
+    </div>
+
+    <!-- 收藏项右键菜单：改名 / 删除 -->
+    <div
+      v-if="favMenu.show"
+      class="favmenu"
+      :style="{ left: favMenu.x + 'px', top: favMenu.y + 'px' }"
+      @click.stop
+      @contextmenu.prevent
+    >
+      <button class="menu-item" @click="askRenameFav(favMenu.index)">改名…</button>
+      <button class="menu-item" @click="removeFav(favMenu.index)">删除收藏</button>
+    </div>
+
+    <!-- 内部拖拽的跟随标签：鼠标出界交给 OLE 之后就不再显示 -->
+    <div
+      v-if="dragGhost.show"
+      class="drag-ghost"
+      :style="{ left: dragGhost.x + 12 + 'px', top: dragGhost.y + 10 + 'px' }"
+    >{{ dragGhost.label }}</div>
+
+    <!-- 新增 / 改名收藏项 -->
+    <div v-if="favDlg.show" class="mask" @click.self="closeFavDlg()">
+      <div class="dlg">
+        <div class="dlg-head">{{ favDlg.index >= 0 ? '改名收藏项' : '新增收藏项' }}</div>
+        <div class="dlg-note">名字</div>
+        <input
+          ref="favNameInput"
+          class="dlg-input"
+          type="text"
+          v-model="favDlg.name"
+          spellcheck="false"
+          placeholder="留空则用路径末段"
+          @keydown.enter.prevent="commitFavDlg()"
+          @keydown.esc.prevent="closeFavDlg()"
+        />
+        <div class="dlg-note">路径</div>
+        <input
+          class="dlg-input"
+          type="text"
+          v-model="favDlg.path"
+          spellcheck="false"
+          placeholder="目录或文件的完整路径"
+          @keydown.enter.prevent="commitFavDlg()"
+          @keydown.esc.prevent="closeFavDlg()"
+        />
+        <div class="dlg-btns">
+          <button @click="commitFavDlg()">确定</button>
+          <button @click="closeFavDlg()">取消</button>
+        </div>
+      </div>
     </div>
 
     <!-- 输入浮层（新建目录 / 重命名） -->
@@ -1566,6 +1915,15 @@ onBeforeUnmount(() => {
 .pv-video { max-width: 100%; max-height: 100%; }
 .pv-audio { width: 90%; }
 .pv-frame { width: 100%; height: 100%; border: 0; background: #fff; }
+/* 收藏区：夹在盘符与底部工具钮之间，可纵向滚动；拖拽悬停时高亮。 */
+.favzone { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; padding: 4px 2px; min-height: 46px; max-height: 40%; overflow-y: auto; border-top: 1px dashed #3d424b; border-radius: 4px; }
+.favzone.hot { background: #1d2a3f; outline: 1px dashed #6ea8fe; }
+.favtitle { font-size: 10px; color: #6b7280; text-align: center; letter-spacing: .1em; }
+.midbar .dbtn.fav { text-align: left; padding: 3px 4px; text-overflow: ellipsis; }
+.midbar .dbtn.fav.dir { color: #7fb0ff; }
+.favempty { font-size: 10px; color: #5d6470; text-align: center; line-height: 1.3; padding: 2px 0; }
+.favmenu { position: fixed; z-index: 60; background: #24272e; border: 1px solid #3d424b; border-radius: 6px; padding: 4px; min-width: 120px; box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+.drag-ghost { position: fixed; z-index: 70; pointer-events: none; background: #24344d; color: #cfe0ff; border: 1px solid #6ea8fe; border-radius: 4px; padding: 2px 8px; font-size: 12px; white-space: nowrap; }
 .pv-text { box-sizing: border-box; width: 100%; height: 100%; margin: 0; padding: 10px 12px; overflow: auto; color: #cfd4dd; background: #12161f; white-space: pre-wrap; word-break: break-all; font-family: Consolas, "Courier New", monospace; font-size: 12px; text-align: left; align-self: stretch; }
 .pv-info { color: #8a919e; padding: 12px; }
 .pv-info.err { color: #e0a0a0; }

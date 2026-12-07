@@ -175,6 +175,10 @@ export interface FMTabState { panes: string[]; active: number }
 export interface FMState { tabs: FMTabState[]; active: number }
 export const GetFMState = (): Promise<FMState> => Call.ByName(`${cfg}.GetFMState`)
 export const SetFMState = (st: FMState): Promise<void> => Call.ByName(`${cfg}.SetFMState`, st)
+// 文件管理器收藏区（fmfavs.json）：全局一份，所有文件管理器标签共用。
+export interface FMFav { name: string; path: string; isDir: boolean }
+export const GetFMFavs = (): Promise<FMFav[]> => Call.ByName(`${cfg}.GetFMFavs`)
+export const SetFMFavs = (list: FMFav[]): Promise<void> => Call.ByName(`${cfg}.SetFMFavs`, list)
 // TestProxy 经该代理建一条到 GitHub API 的隧道（只握手不下载），返一句成功文案，
 // 失败时 reject 的原因里写清了卡在代理本身还是卡在建隧。
 export const TestProxy = (c: ProxyConfig): Promise<string> => Call.ByName(`${cfg}.TestProxy`, c)

@@ -21,6 +21,7 @@ type Store struct {
 	Keymap    KeymapConfig  `json:"keymap"`
 	GlobalKey GlobalKeymap  `json:"globalKey"`
 	FMState   FMState       `json:"fmState"`
+	FMFavs    []FMFav       `json:"fmFavs"`
 	Drafts    []EditorDraft `json:"drafts"`
 	loaded    bool
 }
@@ -36,6 +37,15 @@ type FMTabState struct {
 type FMState struct {
 	Tabs   []FMTabState `json:"tabs"`
 	Active int          `json:"active"`
+}
+
+// FMFav 文件管理器收藏区的一条：显示名 + 目标全路径。目标可以是目录（点一下切过去）
+// 也可以是文件（点一下打开它所在的目录并把光标停在它上面）。收藏是全局的一份，
+// 所有文件管理器标签共用，与会话（fmstate.json）无关。
+type FMFav struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
 }
 
 func NewStore() (*Store, error) {
@@ -184,6 +194,13 @@ func (s *Store) load() error {
 			s.FMState = fm
 		}
 	}
+	// fmfavs.json：文件管理器收藏区。坏了就当空（收藏是锦上添花，不值得为它弹错）。
+	if b, err := os.ReadFile(s.file("fmfavs.json")); err == nil {
+		var favs []FMFav
+		if json.Unmarshal(b, &favs) == nil {
+			s.FMFavs = favs
+		}
+	}
 	// drafts.json：本地文章草稿。独立于 preferences，避免编辑器自动保存触发整套偏好回调。
 	if b, err := os.ReadFile(s.file("drafts.json")); err == nil {
 		var drafts []EditorDraft
@@ -325,6 +342,13 @@ func (s *Store) SaveFMState() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.saveJSON("fmstate.json", s.FMState)
+}
+
+// SaveFMFavs 落盘文件管理器收藏（fmfavs.json）。
+func (s *Store) SaveFMFavs() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.saveJSON("fmfavs.json", s.FMFavs)
 }
 
 // SaveDrafts 落盘本地文章草稿（drafts.json）。
