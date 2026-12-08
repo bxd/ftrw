@@ -372,6 +372,10 @@ export const PickLauncherDir = (): Promise<string> => Call.ByName(`${lan}.PickLa
 // 窗口已被预建常驻，每次呼出后端推一条：页面拿它清空上次输入并重新聚焦。
 export const onLauncherShow = (cb: () => void) =>
   Events.On('launcher:show', () => cb())
+// 后台目录监听发现搜索根里有文件新增/删除，索引已增量刷新：页面收到后
+// 静默重查当前输入即可，不必再按一次热键。
+export const onLauncherIndexChanged = (cb: () => void) =>
+  Events.On('launcher:index-changed', () => cb())
 
 // LauncherReveal 后端把主窗提到前台后推给主窗口的定位事件。事件走全局总线（每个
 // 窗口都会收到），但只有主窗口注册了监听者（App.vue），启动器窗没人听这一条。

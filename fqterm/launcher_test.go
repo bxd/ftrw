@@ -257,7 +257,7 @@ func TestScanDirFiles(t *testing.T) {
 	touch("$RECYCLE.BIN\\ghost.exe")
 
 	seen := map[string]bool{strings.ToLower(touch("dup.exe")): true}
-	got := scanDirFiles([]LauncherDir{{Path: root}, {Path: filepath.Join(root, "gone")}}, []string{"exe", "bat"}, seen)
+	got := scanDirFiles([]LauncherDir{{Path: root}, {Path: filepath.Join(root, "gone")}}, []string{"exe", "bat"}, seen, nil)
 
 	want := map[string]bool{
 		strings.ToLower(filepath.Join(root, "app.exe")):             true,
@@ -276,10 +276,10 @@ func TestScanDirFiles(t *testing.T) {
 		}
 	}
 	// 没目录可搜 / 没后缀都不该报错，只该空手。
-	if got := scanDirFiles(nil, []string{"exe"}, map[string]bool{}); got != nil {
+	if got := scanDirFiles(nil, []string{"exe"}, map[string]bool{}, nil); got != nil {
 		t.Errorf("空目录列表应空手：%+v", got)
 	}
-	if got := scanDirFiles([]LauncherDir{{Path: root}}, nil, map[string]bool{}); got != nil {
+	if got := scanDirFiles([]LauncherDir{{Path: root}}, nil, map[string]bool{}, nil); got != nil {
 		t.Errorf("空后缀列表应空手：%+v", got)
 	}
 }
@@ -294,7 +294,7 @@ func TestScanDirFilesPerDirExts(t *testing.T) {
 	touch("data.csv")
 
 	seen := map[string]bool{}
-	got := scanDirFiles([]LauncherDir{{Path: root, Exts: []string{"txt"}}}, []string{"exe"}, seen)
+	got := scanDirFiles([]LauncherDir{{Path: root, Exts: []string{"txt"}}}, []string{"exe"}, seen, nil)
 
 	want := map[string]bool{
 		strings.ToLower(filepath.Join(root, "app.exe")):   true,
@@ -310,7 +310,7 @@ func TestScanDirFilesPerDirExts(t *testing.T) {
 	}
 	// 专属后缀不该泄漏给别的目录：只搜 csv 目录（无专属）时不收 csv。
 	seen2 := map[string]bool{}
-	if g := scanDirFiles([]LauncherDir{{Path: root}}, []string{"exe"}, seen2); len(g) != 1 {
+	if g := scanDirFiles([]LauncherDir{{Path: root}}, []string{"exe"}, seen2, nil); len(g) != 1 {
 		t.Errorf("无专属后缀时应只收全局 exe：%+v", g)
 	}
 }
@@ -345,6 +345,60 @@ func TestLauncherInvokeRejectsUnknownPath(t *testing.T) {
 	e := &LauncherService{}
 	if err := e.LauncherInvoke(`C:\Start Menu\x.lnk`, false); err == nil {
 		t.Fatal("空索引应拒绝")
+	}
+}
+
+// TestRebuildIndexQueuesBehindRescan 验「全量重建遇上进行中的重扫时排队补跑」。
+// 两者共用 indexing 互斥：直接丢弃会让用户刚保存的搜索范围永远不生效（目录
+// 变更随时会触发增量重扫，撞上的概率不低），所以必须留下 rebuildPending。
+func TestRebuildIndexQueuesBehindRescan(t *testing.T) {
+	s := &LauncherService{
+		prefs:    defaultPreferences(),
+		byRoot:   make(map[string][]LauncherEntry),
+		indexing: true, // 假装一轮重扫正在跑
+	}
+	if err := s.rebuildIndex(); err != nil {
+		t.Fatalf("重扫进行中的重建请求不该报错：%v", err)
+	}
+	if !s.rebuildPending {
+		t.Fatal("重建请求应被记下，否则新搜索范围会静默丢失")
+	}
+	if !s.indexing {
+		t.Fatal("排队请求不该改动进行中那一次的 indexing 标志")
+	}
+}
+
+// TestGroupDirEntriesSkipsForeignPaths 验分组只收落在配置根下的条目：
+// 扫描理论上不会产出外面的路径，但把不属于任何根的静默丢掉，
+// 总比塞进一个空键让增量重扫把它当根刷掉安全。
+func TestGroupDirEntriesSkipsForeignPaths(t *testing.T) {
+	got := groupDirEntries([]LauncherEntry{
+		{Path: `E:\sc\a.exe`},
+		{Path: `C:\elsewhere\b.exe`},
+	}, []LauncherDir{{Path: `E:\sc`}})
+	if len(got) != 1 {
+		t.Fatalf("只该生成一个根的分组：%+v", got)
+	}
+	if n := len(got[lowerPathKey(cleanWatchRoot(`E:\sc`))]); n != 1 {
+		t.Fatalf("根下应有 1 条，实际 %d", n)
+	}
+}
+
+// TestAssembleEntriesCoversAllBlocks 验拼接不漏块：系统块、UWP、按根分组
+// 三块都要出现在扁平索引里，否则搜索会莫名其妙少一类应用。
+func TestAssembleEntriesCoversAllBlocks(t *testing.T) {
+	sys := []LauncherEntry{{Name: "s", Path: `C:\a.lnk`}}
+	uwp := []LauncherEntry{{Name: "u", Path: uwpLauncherPath + "X!App"}}
+	byRoot := map[string][]LauncherEntry{
+		lowerPathKey(cleanWatchRoot(`E:\sc`)): {{Name: "d", Path: `E:\sc\d.exe`}},
+	}
+	got := assembleEntries(sys, uwp, byRoot)
+	if len(got) != 3 {
+		t.Fatalf("三块共 3 条，实际 %d：%+v", len(got), got)
+	}
+	// 拼接不该就地改写入参（byRoot 要留着给下次增量重扫用）。
+	if len(byRoot) != 1 || len(byRoot[lowerPathKey(cleanWatchRoot(`E:\sc`))]) != 1 {
+		t.Fatalf("byRoot 被改动了：%+v", byRoot)
 	}
 }
 

@@ -20,7 +20,7 @@ let composing = false
 let timer: ReturnType<typeof setTimeout> | null = null
 let seq = 0 // 竞态护栏：只采纳最后一次发出的搜索结果
 
-async function runSearch(immediate = false) {
+async function runSearch(immediate = false, keepSel = false) {
   if (timer) { clearTimeout(timer); timer = null }
   if (!immediate) {
     timer = setTimeout(() => { timer = null; void runSearch(true) }, 80)
@@ -31,7 +31,9 @@ async function runSearch(immediate = false) {
     const r = await api.LauncherSearch(q.value)
     if (my !== seq) return
     items.value = r
-    sel.value = 0
+    // keepSel 给后台索引更新用：用户可能正在上下选，列表刷新后停在原处
+    // 比跳回第一条更不吓人（越界了就归零，不然选中态会丢）。
+    sel.value = keepSel && sel.value < r.length ? sel.value : 0
   } catch { /* 后端还没就绪就保留旧列表，不让输入框闪成空白 */ }
 }
 
@@ -111,14 +113,23 @@ function reset() {
 function onWindowFocus() { box.value?.focus() }
 
 let offShow: (() => void) | null = null
+let offIdx: (() => void) | null = null
 onMounted(() => {
   offShow = api.onLauncherShow(reset)
+  // 后台目录监听发现搜索根里有文件增删：索引已增量刷新，这里静默重查当前输入。
+  // keepSel：用户可能正在上下选，列表更新后停在原地更不吓人。
+  offIdx = api.onLauncherIndexChanged(() => {
+    if (timer) { clearTimeout(timer); timer = null }
+    void runSearch(true, true)
+    api.LauncherStatus().then((v) => { info.value = v }).catch(() => {})
+  })
   api.LauncherStatus().then((v) => { info.value = v }).catch(() => {})
   box.value?.focus()
   window.addEventListener('focus', onWindowFocus)
 })
 onBeforeUnmount(() => {
   offShow?.()
+  offIdx?.()
   window.removeEventListener('focus', onWindowFocus)
   if (timer) clearTimeout(timer)
 })

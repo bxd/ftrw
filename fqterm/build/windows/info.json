@@ -1,12 +1,12 @@
 {
 	"fixed": {
-		"file_version": "0.6.8",
-		"product_version": "0.6.8"
+		"file_version": "0.6.9",
+		"product_version": "0.6.9"
 	},
 	"info": {
 		"0409": {
-			"FileVersion": "0.6.8",
-			"ProductVersion": "0.6.8",
+			"FileVersion": "0.6.9",
+			"ProductVersion": "0.6.9",
 			"CompanyName": "FTRW",
 			"FileDescription": "Telnet/SSH BBS Terminal",
 			"LegalCopyright": "© 2026, FTRW",

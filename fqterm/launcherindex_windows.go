@@ -39,8 +39,29 @@ func appShortcutRoots() []string {
 	}
 }
 
-// scanAppShortcuts 收集全部 .lnk、用户指定目录里的可执行文件，并解析目标 exe 路径。
-func scanAppShortcuts(prefs Preferences) ([]LauncherEntry, error) {
+// appShortcutWatchRoots 是 appShortcutRoots 里真实存在的那几条，供目录监听使用。
+// 不存在的根让 CreateFile 失败只会在日志里刷一行「跳过」，不如直接不给。
+func appShortcutWatchRoots() []string {
+	all := appShortcutRoots()
+	out := make([]string, 0, len(all))
+	for _, r := range all {
+		if r == "" {
+			continue
+		}
+		if st, err := os.Stat(r); err == nil && st.IsDir() {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// scanShortcutEntries 扫「开始菜单 + 桌面」四个根下的全部 .lnk 并解析目标 exe。
+// 第二个返回值是已收录的全路径集（小写），供后续用户目录扫描去重用 ——
+// 开始菜单里的 .lnk 常指到安装目录，同一个 exe 不该列两遍。
+//
+// 这一块被当作不可拆的「系统块」：开始菜单变动频率低，且增量重扫按根分组时
+// 它本来也找不到对应的用户目录根，所以统一整块替换。
+func scanShortcutEntries() ([]LauncherEntry, map[string]bool) {
 	var paths []string
 	for _, root := range appShortcutRoots() {
 		if root == "" {
@@ -59,40 +80,36 @@ func scanAppShortcuts(prefs Preferences) ([]LauncherEntry, error) {
 
 	targets := resolveLnkTargets(paths)
 	entries := make([]LauncherEntry, 0, len(paths))
-	seenPath := make(map[string]bool, len(paths))
+	seen := make(map[string]bool, len(paths))
 	for _, p := range paths {
 		name := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
 		if name == "" {
 			continue
 		}
-		entries = append(entries, LauncherEntry{Name: name, Path: p, Target: targets[p]})
-		seenPath[strings.ToLower(p)] = true
+		full, short := pinyinFaces(name)
+		entries = append(entries, LauncherEntry{Name: name, Path: p, Target: targets[p], PinyinFull: full, PinyinShort: short})
+		seen[strings.ToLower(p)] = true
 	}
 	// 名称去重留到打分之后不做：用户开始菜单里同名不同目标的快捷方式真实存在，
 	// 让他在列表里看到两条自己选，比替他猜一条好。
+	return entries, seen
+}
 
-	// 用户指定的额外目录：按后缀收可执行文件。同一个文件可能被 .lnk 指到，
-	// 按全路径去重收进同一张 entries，靠小写路径判重（NTFS 本来就不区分大小写）。
-	for _, e := range scanDirFiles(prefs.LauncherDirs, prefs.LauncherExts, seenPath) {
-		entries = append(entries, e)
-	}
-
-	// UWP 补种：「所有应用」里那批没有物理 .lnk 的应用（计算器、新版记事本、
-	// 商店装的应用等）靠 Get-StartApps 拿。这是一次 powershell 冷启动，跑在
-	// 后台建索引的 goroutine 里不碰启动路径；拿不到只少这批，不拖累主索引。
-	if raw, err := startAppsCSVOutput(); err != nil {
+// loadUWPEntries 跑一次 Get-StartApps 拿没有物理 .lnk 的 UWP 应用（计算器、
+// 新版记事本、商店装的应用等）。这是一次 PowerShell 冷启动（实测 8 秒量级），
+// 只在首次建索引时跑；目录变更触发的增量重扫复用它上一次的结果。
+func loadUWPEntries() []LauncherEntry {
+	raw, err := startAppsCSVOutput()
+	if err != nil {
 		log.Printf("启动器 UWP 补种跳过：%v", err)
-	} else {
-		before := len(entries)
-		entries = mergeUWPApps(entries, parseStartAppsCSV(raw))
-		log.Printf("启动器 UWP 补种：%d/%d 个", len(entries)-before, len(parseStartAppsCSV(raw)))
+		return nil
 	}
-
-	// 拼音面在合并之后统一生成：.lnk、指定目录与 UWP 三批条目同一条路，不会漏半边。
-	for i := range entries {
-		entries[i].PinyinFull, entries[i].PinyinShort = pinyinFaces(entries[i].Name)
+	uwp := mergeUWPApps(nil, parseStartAppsCSV(raw))
+	for i := range uwp {
+		uwp[i].PinyinFull, uwp[i].PinyinShort = pinyinFaces(uwp[i].Name)
 	}
-	return entries, nil
+	log.Printf("启动器 UWP 补种：%d 个", len(uwp))
+	return uwp
 }
 
 // 目录文件扫描的闸门：指定目录可能盖住整个盘，递归深度、单目录条目数与
@@ -107,7 +124,10 @@ const (
 // （小写），命中则跳过 —— 开始菜单的 .lnk 指到安装目录时，同一个 exe 不列两遍。
 // 不存在的目录静默跳过：用户卸了软件、改了盘符，不该让索引报错。
 // 每个目录的有效后缀 = 全局 globalExts ∪ 该目录专属 d.Exts（叠加），专属为空即只用全局。
-func scanDirFiles(dirs []LauncherDir, globalExts []string, seen map[string]bool) []LauncherEntry {
+//
+// only 非空时只扫这几个根下的目录（增量重扫用）：比较走小写前缀匹配，
+// 把「根目录改动了」收缩成「只重扫这一个根」，而不是又花 3 秒扫全部 6 个根。
+func scanDirFiles(dirs []LauncherDir, globalExts []string, seen map[string]bool, only []string) []LauncherEntry {
 	if len(dirs) == 0 {
 		return nil
 	}
@@ -125,9 +145,28 @@ func scanDirFiles(dirs []LauncherDir, globalExts []string, seen map[string]bool)
 		if len(want) == 0 {
 			continue // 全局与专属都空：这个目录没东西可搜
 		}
+		if len(only) > 0 && !pathUnderAny(d.Path, only) {
+			continue // 增量重扫：这个目录不在本次脏根里
+		}
 		st.walk(d.Path, 0, want)
 	}
 	return st.out
+}
+
+// pathUnderAny 判断 p 是否在 roots 任一条之下（含相等）。比较用 cleanWatchRoot
+// 归一后的小写形式：NTFS 不区分大小写，且用户手填的路径常带尾斜杠。
+func pathUnderAny(p string, roots []string) bool {
+	pp := lowerPathKey(cleanWatchRoot(p))
+	for _, r := range roots {
+		rr := lowerPathKey(cleanWatchRoot(r))
+		if rr == "" {
+			continue
+		}
+		if pp == rr || strings.HasPrefix(pp, rr+"\\") {
+			return true
+		}
+	}
+	return false
 }
 
 // extSet 把后缀列表规整成小写集合：剪前导/尾随点、剪空白、丢空项。
@@ -199,7 +238,8 @@ func (st *dirScanState) walk(dir string, depth int, want map[string]bool) {
 		}
 		st.seen[key] = true
 		// Target 也填自身：打分面的 exe 名与 Path 名同源，不解析、不白送一个空面。
-		st.out = append(st.out, LauncherEntry{Name: name, Path: path, Target: path})
+		full, short := pinyinFaces(name)
+		st.out = append(st.out, LauncherEntry{Name: name, Path: path, Target: path, PinyinFull: full, PinyinShort: short})
 	}
 }
 

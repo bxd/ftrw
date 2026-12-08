@@ -37,6 +37,10 @@ const (
 	// launcherEventShow 通知页面「又被呼出了」：清空上次的输入并重新聚焦。
 	launcherEventShow = "launcher:show"
 
+	// launcherEventIndexChanged 索引在后台被增量刷新了（目录里有文件新增/删除）。
+	// 页面收到后静默重查一次当前输入 —— 不必再按热键，列表自己就变了。
+	launcherEventIndexChanged = "launcher:index-changed"
+
 	// launcherEventReveal 通知主窗口「把这条路径在文件管理器里显示出来」：
 	// Shift+Enter 只在左栏定位选中，Alt+Enter 额外在右栏预览。接收方见
 	// App.vue（复用/新建文件管理器标签）与 FileManagerView.vue（实际定位）。
@@ -100,10 +104,33 @@ type LauncherService struct {
 	ready    bool
 	indexing bool
 	prefs    Preferences
+
+	// rebuildPending 记下「重扫进行中又来了一次全量重建请求」。
+	// 两者共用 indexing 互斥，直接丢弃会让用户刚保存的搜索范围永远不生效
+	// （目录变更随时会触发增量重扫，碰上的概率不低），所以排队补跑一轮。
+	rebuildPending bool
+
+	// 索引按来源分块缓存，让「某个根目录下的文件变了」只重扫那一个根：
+	// sysEntries 是开始菜单+桌面的 .lnk（整块替换，变动频率低），
+	// uwp 是 Get-StartApps 的产物（8 秒冷启动，绝不能每次重扫都跑），
+	// byRoot 是按搜索根分组的目录文件项（键为小写归一化路径）。
+	sysEntries []LauncherEntry
+	uwp        []LauncherEntry
+	byRoot     map[string][]LauncherEntry
+
+	watcher *launcherWatcher
 }
 
 func NewLauncherService() *LauncherService {
-	return &LauncherService{prefs: defaultPreferences()}
+	s := &LauncherService{
+		prefs:  defaultPreferences(),
+		byRoot: make(map[string][]LauncherEntry),
+	}
+	// 目录监听的真正启动在 Init（窗口就绪之后）；这里只把回调接好。
+	s.watcher = newPlatformWatcher(nil, func(roots []string) {
+		go s.rescanRoots(roots)
+	})
+	return s
 }
 
 // Bind 在 main 建好主窗口之后注入依赖。ctl 允许传 nil（测试形态）。
@@ -292,11 +319,14 @@ func (s *LauncherService) LauncherHide() { s.hide() }
 /* 索引                                                                         */
 /* --------------------------------------------------------------------------- */
 
-// rebuildIndex 重扫快捷方式与用户指定目录。平台实现在 launcherindex_windows.go
+// rebuildIndex 全量重扫快捷方式与用户指定目录。平台实现在 launcherindex_windows.go
 // （非 Windows 是空桩）。
 func (s *LauncherService) rebuildIndex() error {
 	s.mu.Lock()
 	if s.indexing {
+		// 增量重扫正在跑：它的结果不含新范围，标记一下让它跑完再来一轮，
+		// 否则用户刚保存的搜索根会被这一次吞掉。
+		s.rebuildPending = true
 		s.mu.Unlock()
 		return nil
 	}
@@ -304,27 +334,199 @@ func (s *LauncherService) rebuildIndex() error {
 	prefs := s.prefs
 	s.mu.Unlock()
 
-	entries, err := scanAppShortcuts(prefs)
+	// 全量扫：开始菜单/桌面一块、用户目录按根分块、UWP 跑一次。
+	sysEntries, seen := scanShortcutEntries()
+	dirEntries := scanDirFiles(prefs.LauncherDirs, prefs.LauncherExts, seen, nil)
+	uwp := loadUWPEntries()
+	grouped := groupDirEntries(dirEntries, prefs.LauncherDirs)
+
+	entries := assembleEntries(sysEntries, uwp, grouped)
 	removed := 0
-	if err == nil {
-		deduped := dedupByTarget(entries)
+	if deduped := dedupByTarget(entries); len(deduped) != len(entries) {
 		removed = len(entries) - len(deduped)
 		entries = deduped
 	}
 
 	s.mu.Lock()
 	s.indexing = false
-	if err == nil {
-		s.entries = entries
-		s.ready = true
-	}
-	n := len(s.entries)
+	s.sysEntries, s.uwp, s.byRoot = sysEntries, uwp, grouped
+	s.entries = entries
+	s.ready = true
+	n := len(entries)
+	// 扫的这段时间里用户可能又改了一轮范围（再次保存偏好）：
+	// 本轮用的是旧 prefs，补一轮才能让新范围生效。
+	pending := s.rebuildPending
+	s.rebuildPending = false
 	s.mu.Unlock()
-	if err != nil {
-		return err
+
+	// 依照最终生效的搜索根重建监听（首次调用时顺带把监听拉起来）。
+	s.refreshWatcher()
+	log.Printf("启动器索引完成：%d 条（同目标合并 %d 条）", n, removed)
+
+	if pending {
+		if err := s.rebuildIndex(); err != nil {
+			log.Printf("启动器补跑全量重建失败：%v", err)
+		}
 	}
-	log.Printf("启动器索引完成：%d 个快捷方式（同目标合并 %d 条）", n, removed)
 	return nil
+}
+
+// rescanRoots 是被目录监听回调的那条增量路径：只重扫传入的这几个根。
+// 看门狗与 rebuildIndex 共用 s.indexing 互斥：两者同时跑只会白耗 CPU，
+// 且后完成的那一次会用陈旧数据盖掉新数据。
+//
+// 开始菜单/桌面四个根也要监：那里新增/.删除 .lnk 同样是「应用变了」。
+// 这些根不属于用户目录扫描范围，所以它们脏了就重扫整块系统条目（很快，
+// 不跑 Get-StartApps）。
+func (s *LauncherService) rescanRoots(roots []string) {
+	if len(roots) == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.indexing {
+		s.mu.Unlock()
+		return // 全量重扫正在进行，它一会儿就是最新的
+	}
+	s.indexing = true
+	prefs := s.prefs
+	sysEntries := s.sysEntries
+	uwp := s.uwp
+	s.mu.Unlock()
+
+	// 脏根分两拨：系统块（开始菜单/桌面）与用户目录根。两拨不互斥 ——
+	// 用户完全可能把搜索根配在桌面之下（C:\Users\X\Desktop\工具），那一个
+	// 脏根既该重扫 .lnk 块，也该重扫它自己的目录文件。
+	var sysDirty bool
+	sysRoots := appShortcutWatchRoots()
+	dirPaths := make([]string, 0, len(prefs.LauncherDirs))
+	for _, d := range prefs.LauncherDirs {
+		dirPaths = append(dirPaths, d.Path)
+	}
+	dirRoots := make([]string, 0, len(roots))
+	for _, r := range roots {
+		if pathUnderAny(r, sysRoots) {
+			sysDirty = true
+		}
+		if pathUnderAny(r, dirPaths) {
+			dirRoots = append(dirRoots, r)
+		}
+	}
+
+	if sysDirty {
+		// 重扫系统块，但 UWP 不重跑（不改就复用，不付 PowerShell 冷启动）。
+		// scanShortcutEntries 永远返回非 nil 切片，这里就是整块替换：
+		// 开始菜单被清空时索引里的旧条目也该跟着消失。
+		sysEntries, _ = scanShortcutEntries()
+	}
+
+	var fresh map[string][]LauncherEntry
+	if len(dirRoots) > 0 {
+		scan := scanDirFiles(prefs.LauncherDirs, prefs.LauncherExts, shortcutSeenSet(sysEntries), dirRoots)
+		fresh = groupDirEntries(scan, prefs.LauncherDirs)
+	}
+
+	s.mu.Lock()
+	// 把本次重扫的根换掉，其余根原样保留。用 dirRoots 而不是 fresh 的键集合：
+	// 如果某个根被删空了，fresh 里根本没有它，但旧数据必须被清掉。
+	for _, r := range dirRoots {
+		k := lowerPathKey(cleanWatchRoot(r))
+		if v, ok := fresh[k]; ok {
+			s.byRoot[k] = v
+		} else {
+			delete(s.byRoot, k)
+		}
+	}
+	s.sysEntries = sysEntries
+	entries := assembleEntries(sysEntries, uwp, s.byRoot)
+	// 与全量建索引走同一道手：刚出现的 exe 可能已经被某条 .lnk 指到，
+	// 不去重就会在列表里多出一条重复项（用户会看到两个一模一样的名字）。
+	entries = dedupByTarget(entries)
+	s.indexing = false
+	s.entries = entries
+	n := len(entries)
+	win := s.win
+	pending := s.rebuildPending
+	s.rebuildPending = false
+	s.mu.Unlock()
+
+	log.Printf("启动器增量重扫（%d 个根，系统块=%v）：%d 条", len(roots), sysDirty, n)
+	// 推送变更：页面收到后静默重查当前输入，不必再按一次热键。
+	if win != nil {
+		win.EmitEvent(launcherEventIndexChanged, nil)
+	}
+
+	// 扫的这段时间里有人要求全量重建（用户保存了搜索范围）：现在笔交出去，补那一轮。
+	if pending {
+		if err := s.rebuildIndex(); err != nil {
+			log.Printf("启动器补跑全量重建失败：%v", err)
+		}
+	}
+}
+
+// assembleEntries 把三块数据拼成搜索用的扁平列表。拼音面在各条创建时已经生成
+// （见 launcherindex_windows.go），这里不再重算 —— 全量重建时那是几千次
+// go-pinyin 调用，白花 10ms 以上。
+func assembleEntries(sys, uwp []LauncherEntry, byRoot map[string][]LauncherEntry) []LauncherEntry {
+	out := make([]LauncherEntry, 0, len(sys)+len(uwp))
+	out = append(out, sys...)
+	out = append(out, uwp...)
+	for _, v := range byRoot {
+		out = append(out, v...)
+	}
+	return out
+}
+
+// groupDirEntries 把目录扫描结果按所属根分组（小写归一化路径为键）。
+// 匹配取「最长的那条配置根」：搜索根允许嵌套（E:\sc 只搜 exe、
+// E:\sc\sub 额外搜 txt 是合法用法），子根下的条目必须归子根 ——
+// 按声明顺序首先命中会让归属随配置顺序漂移，增量重扫就会把条目
+// 写到错误的键上，父根和子根互相覆盖。
+func groupDirEntries(entries []LauncherEntry, dirs []LauncherDir) map[string][]LauncherEntry {
+	out := make(map[string][]LauncherEntry, len(dirs))
+	for _, e := range entries {
+		key, best := "", -1
+		for _, d := range dirs {
+			if !pathUnderAny(e.Path, []string{d.Path}) {
+				continue
+			}
+			if n := len(cleanWatchRoot(d.Path)); n > best {
+				key, best = lowerPathKey(cleanWatchRoot(d.Path)), n
+			}
+		}
+		if key == "" {
+			continue // 理论上不会发生：目录扫描只会产出配置根下的条目
+		}
+		out[key] = append(out[key], e)
+	}
+	return out
+}
+
+// shortcutSeenSet 重建「已收录快捷方式路径」集，增量重扫时依旧按全路径去重。
+func shortcutSeenSet(sys []LauncherEntry) map[string]bool {
+	seen := make(map[string]bool, len(sys))
+	for _, e := range sys {
+		seen[strings.ToLower(e.Path)] = true
+	}
+	return seen
+}
+
+// refreshWatcher 按当前生效的搜索根重建监听。搜索根来自 prefs.LauncherDirs，
+// 外加开始菜单/桌面那四个（那里新增 .lnk 也算应用变化，同样值得重扫）。
+func (s *LauncherService) refreshWatcher() {
+	if s.watcher == nil {
+		return
+	}
+	s.mu.Lock()
+	dirs := s.prefs.LauncherDirs
+	s.mu.Unlock()
+
+	roots := make([]string, 0, len(dirs)+len(appShortcutWatchRoots()))
+	for _, d := range dirs {
+		roots = append(roots, d.Path)
+	}
+	roots = append(roots, appShortcutWatchRoots()...)
+	s.watcher.setRoots(roots)
+	s.watcher.start()
 }
 
 // dedupByTarget 把指向同一目标的条目收敛成一条（大小写不敏感）：同一应用常在
