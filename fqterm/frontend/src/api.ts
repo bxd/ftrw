@@ -98,7 +98,8 @@ export interface Preferences {
   proxyPass: string
   // 启动器搜索范围：开始菜单与桌面永远在搜，launcherDirs 只填额外目录；
   // launcherExts 出厂 exe/lnk/bat/ps1/com，整列清空后端会退回出厂值。
-  // 每个目录条目还能带自己的专属后缀 exts：扫它时有效后缀 = 全局 launcherExts ∪ exts（叠加）。
+  // 每个目录条目还能带自己的专属后缀 exts：有效后缀 = 全局 launcherExts ∪ exts（叠加）。
+  // 搜这些目录时优先交给 Everything，本机没有 Everything 客户端才回退到内置递归扫描。
   launcherDirs: LauncherDir[]
   launcherExts: string[]
 }
@@ -341,19 +342,27 @@ export const IPReload = (): Promise<void> => Call.ByName(`${ipsvc}.Reload`)
 
 // ---- 启动器（?view=launcher 隐藏常驻窗）----
 
-// 一条命中。path 是 .lnk 全路径（invoke 用它），target 是解析出的 exe 路径，
-// 可能为空（只用于展示与匹配）。
+// 一条命中。path 是 .lnk 全路径或 shell:AppsFolder 动词（invoke 用它），target 是解析出的
+// exe 路径，可能为空（只用于展示与匹配）。
+// kind 由后端 launcherEntryKind 判定：'uwp' 商店应用、'app' 快捷方式、'file' 文件。
+// 前端拿它选图标与副标题，也拿它决定是否需要先取图标（UWP 没有文件实体）。
 export interface LauncherResult {
   name: string
   path: string
   target: string
+  kind: string
   score: number
 }
 
+// 索引状态。fileBackend 是文件块当前由谁供给：'everything'（Everything 索引快照，
+// 内置递归扫描与用户目录监听都不跑）或 'builtin'（内置扫描 + 目录监听）；
+// fileCount 是文件条数（不含应用）。
 export interface LauncherInfo {
   ready: boolean
   count: number
   indexing: boolean
+  fileBackend: string
+  fileCount: number
 }
 
 export const LauncherSearch = (query: string): Promise<LauncherResult[]> =>
@@ -361,6 +370,19 @@ export const LauncherSearch = (query: string): Promise<LauncherResult[]> =>
 // elevate=true 走 runas 动词（Ctrl+Enter 以管理员身份启动，UAC 由系统弹）。
 export const LauncherInvoke = (path: string, elevate = false): Promise<void> => Call.ByName(`${lan}.LauncherInvoke`, path, elevate)
 export const LauncherHide = (): Promise<void> => Call.ByName(`${lan}.LauncherHide`)
+
+// 右栏操作菜单。清单由后端按条目类型现算（UWP 只剩「打开」；文件才谈得上定位/预览/
+// 复制文件），hint 也是后端按顺序发的 Ctrl+数字；前端只管显示与回传 id。
+export interface LauncherAction {
+  id: string
+  label: string
+  hint: string
+}
+export const LauncherActions = (path: string): Promise<LauncherAction[]> =>
+  Call.ByName(`${lan}.LauncherActions`, path)
+// path 必须是索引里的条目（后端白名单校验，与 LauncherInvoke 同一道闸）。
+export const LauncherRunAction = (path: string, action: string): Promise<void> =>
+  Call.ByName(`${lan}.LauncherRunAction`, path, action)
 export const LauncherStatus = (): Promise<LauncherInfo> => Call.ByName(`${lan}.LauncherInfo`)
 export const LauncherRebuild = (): Promise<void> => Call.ByName(`${lan}.LauncherRebuild`)
 // LauncherReveal：把当前命中的路径交给主窗口的文件管理器标签（Shift+Enter 定位、
@@ -372,8 +394,8 @@ export const PickLauncherDir = (): Promise<string> => Call.ByName(`${lan}.PickLa
 // 窗口已被预建常驻，每次呼出后端推一条：页面拿它清空上次输入并重新聚焦。
 export const onLauncherShow = (cb: () => void) =>
   Events.On('launcher:show', () => cb())
-// 后台目录监听发现搜索根里有文件新增/删除，索引已增量刷新：页面收到后
-// 静默重查当前输入即可，不必再按一次热键。
+// 后台索引有变化（Everything 模式下每次呼出拉一次快照，回退态由目录监听发现
+// 文件新增/删除）：页面收到后静默重查当前输入即可，不必再按一次热键。
 export const onLauncherIndexChanged = (cb: () => void) =>
   Events.On('launcher:index-changed', () => cb())
 

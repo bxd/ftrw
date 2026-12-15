@@ -31,10 +31,11 @@ var (
 )
 
 const (
-	cfDIB       = 8
-	cfDIBV5     = 17
-	cpACP       = 0
-	maxClipData = 64 << 20
+	cfUnicodeText = 13 // CF_UNICODETEXT
+	cfDIB         = 8
+	cfDIBV5       = 17
+	cpACP         = 0
+	maxClipData   = 64 << 20
 )
 
 // 剪贴板 API 必须串行访问；OpenClipboard 本身也会拒绝其它占用者。这里过桥到
@@ -157,6 +158,52 @@ func normalizeClipboardFilePaths(paths []string) ([]string, error) {
 		return nil, errors.New("没有可复制的文件")
 	}
 	return out, nil
+}
+
+// writeClipboardText 把一段纯文本写进系统剪贴板（CF_UNICODETEXT）。启动器右栏的
+// 「复制完整路径 / 复制文件名」用它；webview 里的 navigator.clipboard 在失焦时机
+// 不可靠，这里走与文件列表同一套 Win32 调用。
+func writeClipboardText(text string) error {
+	utf16, err := syscall.UTF16FromString(text)
+	if err != nil {
+		return fmt.Errorf("文本含无法编码的字符：%w", err)
+	}
+	var invokeErr error
+	application.InvokeSync(func() {
+		invokeErr = writeClipboardUnicode(utf16)
+	})
+	return invokeErr
+}
+
+// writeClipboardUnicode 在已拿到剪贴板的前提下写入一串 UTF-16（含结尾零）。
+// 数据所有权交给系统，成功后不能再 GlobalFree。
+func writeClipboardUnicode(utf16 []uint16) error {
+	if !openClipboard() {
+		return errors.New("系统剪贴板正被其它程序占用，请稍后重试")
+	}
+	defer procCloseClipboard.Call()
+	size := len(utf16) * 2
+	h, _, _ := procGlobalAlloc.Call(gmemMoveable|gmemZeroInit, uintptr(size))
+	if h == 0 {
+		return errors.New("分配剪贴板文本缓冲区失败")
+	}
+	locked, _, _ := procGlobalLock.Call(h)
+	if locked == 0 {
+		procGlobalFree.Call(h)
+		return errors.New("锁定剪贴板文本缓冲区失败")
+	}
+	p := *(*unsafe.Pointer)(unsafe.Pointer(&locked)) // 与 HDrop 那条相同的 vet 安全重解释
+	copy(unsafe.Slice((*byte)(p), size), unsafe.Slice((*byte)(unsafe.Pointer(&utf16[0])), size))
+	procGlobalUnlock.Call(h)
+	procEmptyClipboard.Call()
+	if r, _, callErr := procSetClipboardData.Call(cfUnicodeText, h); r == 0 {
+		procGlobalFree.Call(h)
+		if callErr != syscall.Errno(0) {
+			return fmt.Errorf("写入系统剪贴板失败：%w", callErr)
+		}
+		return errors.New("写入系统剪贴板失败")
+	}
+	return nil
 }
 
 func clipboardUTF16(value string) *uint16 {

@@ -13,3 +13,9 @@ func copyFilesToClipboard(paths []string) error {
 func readEditorClipboard() (EditorClipboardData, error) {
 	return EditorClipboardData{Files: []string{}}, nil
 }
+
+// 启动器右栏的「复制路径」在其它平台交给浏览器默认行为（前端 navigator.clipboard
+// 兜底），这里只让调用方拿到一句明确错误而不是编译失败。
+func writeClipboardText(text string) error {
+	return errors.New("当前系统不支持写入系统剪贴板文本")
+}

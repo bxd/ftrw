@@ -86,6 +86,30 @@ function removeDir(i: number) {
   p.launcherDirs.splice(i, 1)
 }
 
+/* ---------------- 启动器：文件搜索后端 ---------------- */
+
+// 状态行读后端 LauncherStatus：Everything 在工作时，内置递归扫描与额外目录的
+// 文件监听都不跑（文件变化靠它的 USN 索引实时保持）；本机没有 Everything
+// 客户端才回到内置扫描。两条路的实时性来源不同，值得让用户看见。
+const launcherStatus = ref('')
+
+function refreshLauncherStatus() {
+  api.LauncherStatus()
+    .then((v) => {
+      const n = v?.fileCount ?? 0
+      launcherStatus.value = v?.fileBackend === 'everything'
+        ? `文件搜索：Everything 索引（需 Everything 客户端在后台运行；标准账户请在 Everything 选项里启用服务）· 当前 ${n} 个文件`
+        : `未检测到 Everything 客户端，当前使用内置目录扫描 · 当前 ${n} 个文件`
+    })
+    .catch(() => { launcherStatus.value = '' })
+}
+
+function pickTab(id: TabId) {
+  tab.value = id
+  // 每次进来都重读一次：Everything 可能刚被打开，也可能刚被关掉。
+  if (id === 'launcher') refreshLauncherStatus()
+}
+
 /* ---------------- 随系统启动 ---------------- */
 
 // 随系统启动不进 Preferences：它的唯一事实来源是注册表（HKCU\...\Run），
@@ -170,6 +194,7 @@ onMounted(() => {
   api.ListSystemFonts().then((f) => { fonts.value = f || [] }).catch(() => { fonts.value = [] })
   api.GetAutostart().then((v) => { autostart.value = !!v; autostartInit.value = !!v }).catch(() => {})
   api.AppVersion().then((v) => { appVersion.value = v || 'dev' }).catch(() => { appVersion.value = 'dev' })
+  refreshLauncherStatus()
   refreshIPStatus()
   offIPU = api.onIPUpdate((d) => {
     if (d.state === 'downloading') {
@@ -206,14 +231,14 @@ function doSave() {
       <div class="head"><span>偏好设置</span><button class="x" @click="emit('close')">✕</button></div>
       <div class="body">
         <nav class="side">
-          <button v-for="t in tabs" :key="t.id" class="nav" :class="{ on: tab === t.id }" @click="tab = t.id">{{ t.label }}</button>
+          <button v-for="t in tabs" :key="t.id" class="nav" :class="{ on: tab === t.id }" @click="pickTab(t.id)">{{ t.label }}</button>
         </nav>
         <div class="form">
           <!-- ============ 启动器 ============ -->
           <template v-if="tab === 'launcher'">
             <fieldset>
               <legend>额外搜索目录</legend>
-              <div class="hint top">开始菜单与桌面永远在搜索范围内，这里只加「额外目录」（比如软件安装目录），递归扫描其中的可执行文件。</div>
+              <div class="hint top">开始菜单与桌面永远在搜索范围内，这里只加「额外目录」（比如软件安装目录），搜它下面的可执行文件与指定后缀文件（优先交给 Everything 索引）。</div>
               <div class="dirlist">
                 <div v-for="(d, i) in p.launcherDirs" :key="d.path" class="dirrow">
                   <div class="dirtop">
@@ -235,6 +260,10 @@ function doSave() {
             <fieldset>
               <legend>呼出</legend>
               <div class="hint top">全局热键默认 <code>双击 Ctrl+Alt</code>（间隔可在「热键」窗口的跨应用热键页调整）；搜索支持应用名、exe 名与中文名的拼音（全拼 / 首字母）。</div>
+            </fieldset>
+            <fieldset v-if="launcherStatus">
+              <legend>当前状态</legend>
+              <div class="hint top">{{ launcherStatus }}</div>
             </fieldset>
           </template>
 

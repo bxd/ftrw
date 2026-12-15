@@ -169,28 +169,8 @@ func pathUnderAny(p string, roots []string) bool {
 	return false
 }
 
-// extSet 把后缀列表规整成小写集合：剪前导/尾随点、剪空白、丢空项。
-func extSet(exts []string) map[string]bool {
-	out := make(map[string]bool, len(exts))
-	for _, ex := range exts {
-		if ex = strings.ToLower(strings.Trim(ex, ".")); ex != "" {
-			out[ex] = true
-		}
-	}
-	return out
-}
-
-// mergeExtSets 返回 a ∪ b 的新集合，不改动入参（globalWant 会被多个目录共用）。
-func mergeExtSets(a, b map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(a)+len(b))
-	for k := range a {
-		out[k] = true
-	}
-	for k := range b {
-		out[k] = true
-	}
-	return out
-}
+// extSet / mergeExtSets / effectiveExts 现在是跨平台共用的后缀工具，搬到 launcher.go
+// （Everything 快照的收录口径与这里回退扫描的口径必须出自同一张后缀表）。
 
 type dirScanState struct {
 	seen map[string]bool

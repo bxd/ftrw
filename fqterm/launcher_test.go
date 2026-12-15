@@ -384,17 +384,23 @@ func TestGroupDirEntriesSkipsForeignPaths(t *testing.T) {
 	}
 }
 
-// TestAssembleEntriesCoversAllBlocks 验拼接不漏块：系统块、UWP、按根分组
-// 三块都要出现在扁平索引里，否则搜索会莫名其妙少一类应用。
+// TestAssembleEntriesCoversAllBlocks 验拼接不漏块：系统块、UWP、按根分组、
+// Everything 快照四块都要出现在扁平索引里（后两块只会有一块非空，但拼接
+// 不该认识这种事），否则搜索会莫名其妙少一类结果。
 func TestAssembleEntriesCoversAllBlocks(t *testing.T) {
 	sys := []LauncherEntry{{Name: "s", Path: `C:\a.lnk`}}
 	uwp := []LauncherEntry{{Name: "u", Path: uwpLauncherPath + "X!App"}}
 	byRoot := map[string][]LauncherEntry{
 		lowerPathKey(cleanWatchRoot(`E:\sc`)): {{Name: "d", Path: `E:\sc\d.exe`}},
 	}
-	got := assembleEntries(sys, uwp, byRoot)
-	if len(got) != 3 {
-		t.Fatalf("三块共 3 条，实际 %d：%+v", len(got), got)
+	files := []LauncherEntry{{Name: "f", Path: `F:\snap\f.exe`}}
+	got := assembleEntries(sys, uwp, byRoot, files)
+	if len(got) != 4 {
+		t.Fatalf("四块共 4 条，实际 %d：%+v", len(got), got)
+	}
+	// 文件块垫底：dedupByTarget 留先扫到的那条，.lnk 撞同一目标时该让 .lnk 赢。
+	if got[len(got)-1].Path != `F:\snap\f.exe` {
+		t.Errorf("快照项应排在末尾：%+v", got)
 	}
 	// 拼接不该就地改写入参（byRoot 要留着给下次增量重扫用）。
 	if len(byRoot) != 1 || len(byRoot[lowerPathKey(cleanWatchRoot(`E:\sc`))]) != 1 {

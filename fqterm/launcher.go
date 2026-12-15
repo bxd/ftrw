@@ -3,12 +3,14 @@ package main
 import (
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/mozillazg/go-pinyin"
@@ -24,8 +26,13 @@ import (
 // Show + 抢前台（forceForeground 那套前台锁处理与 quake/预览窗完全同源）。
 //
 // 首版只做应用搜索：索引扫开始菜单（用户+全体）与桌面（用户+公用）的 .lnk，
-// 文件搜索、命令、书签留待后续。启动一律 ShellExecuteW 打 .lnk 本体，系统
+// 命令、书签留待后续。启动一律 ShellExecuteW 打 .lnk 本体，系统
 // 负责参数与工作目录，所以 TargetPath 解析只服务于匹配，解析失败不影响启动。
+//
+// 额外目录里的文件搜索现在优先走 Everything（见 loadFileEntries）：拉一次快照就拿到
+// 目录下的候选文件，不再自己递归扫盘、也不再给用户目录挂 ReadDirectoryChangesW
+// 监听（Everything 的 USN 索引自己保持实时）。本机没跑 Everything 客户端时自动
+// 退回原来的递归扫描 + 目录监听，两条路严格互斥，不会同时跑。
 
 const (
 	// launcherPageURL 走 main.ts 的 ?view= 分流，与预览窗同一套机制：共用前端
@@ -49,10 +56,33 @@ const (
 	// launcherMaxResults 一屏给键盘够选的宽度，再多也没人滚。
 	launcherMaxResults = 20
 
-	// launcherWidth/Height 是窗口 DIP 尺寸。Alfred 式：宽条居中、悬在工作区上方。
-	launcherWidth  = 640
-	launcherHeight = 420
+	// launcherWidth/Height 是窗口 DIP 尺寸。三栏式（搜索条 / 结果列表 / 详情与操作）：
+	// 左栏要给「应用名 + 完整路径」两行并排留够宽度，右栏要放下操作名与快捷键。
+	launcherWidth  = 920
+	launcherHeight = 600
+
+	// launcherFileMaxEntries 是文件块（Everything 快照）的总量闸门：上限只为兜住
+	// 内存与拼音生成耗时，命中截断时记日志。回退扫描另有自己的闸门
+	// （dirScanMaxDepth / dirScanMaxEntries / dirScanMaxTotal）。
+	launcherFileMaxEntries = 20000
+
+	// everythingRefreshMinInterval：Everything 模式下两次快照拉取的最小间隔。
+	// 呼出启动器就拉一次，让 Everything 的 USN 实时索引直接生效，不必自己盯目录。
+	everythingRefreshMinInterval = 1 * time.Second
+
+	// everythingProbeCooldown：已经退回内置扫描后，隔这么久才再探一次 Everything
+	// 是否回来。探测是一次 IPC，别拿它去追每一次呼出。
+	everythingProbeCooldown = 5 * time.Second
 )
+
+// everythingProbeQuery 是一条注定落空的查询，只用来问「Everything 客户端在不在」。
+// 后缀取得足够怪，避免真撞到用户文件，白跑一遍大结果集。
+const everythingProbeQuery = `file: ext:zzftrwprobe`
+
+// pinyinCacheMax 是拼音面缓存的条目闸门：快照换得再勤，名字基本是稳定的一批，
+// 缓存只为省掉重复的 go-pinyin 调用；真超了（用户把整个盘配成搜索根）就整张重来，
+// 不做逐出。
+const pinyinCacheMax = 100000
 
 // LauncherEntry 是一条索引项。Path 是 .lnk 全路径或 shell:AppsFolder 动词（invoke 用它），
 // Target 是解析出的 exe 路径（可能为空），Alias 是额外的可搜英文名（UWP 从包名
@@ -68,19 +98,44 @@ type LauncherEntry struct {
 	PinyinShort string
 }
 
-// LauncherResult 交给前端的一条命中。
+// LauncherResult 交给前端的一条命中。Kind 与 launcherEntryKind 同源（uwp / app / file）：
+// 前端靠它选图标与副标题，不必自己拆路径猜类型。
 type LauncherResult struct {
 	Name   string `json:"name"`
 	Path   string `json:"path"`
 	Target string `json:"target"`
+	Kind   string `json:"kind"`
 	Score  int    `json:"score"`
 }
 
 // LauncherInfo 是索引状态快照，页面用它显示占位提示。
+// FileBackend 是文件块当前由谁供给："everything"（Everything 索引）或
+// "builtin"（内置递归扫描 + 目录监听）；FileCount 是文件条数（不含应用）。
 type LauncherInfo struct {
-	Ready    bool `json:"ready"`
-	Count    int  `json:"count"`
-	Indexing bool `json:"indexing"`
+	Ready       bool   `json:"ready"`
+	Count       int    `json:"count"`
+	Indexing    bool   `json:"indexing"`
+	FileBackend string `json:"fileBackend"`
+	FileCount   int    `json:"fileCount"`
+}
+
+// launcherFileMode 是文件块的后端。两条路严格互斥：Everything 在工作时，
+// 内置递归扫描与用户目录监听一概不运行（见 loadFileEntries / refreshWatcher）。
+type launcherFileMode int
+
+const (
+	// fileModeBuiltin 是零值：还没探过 Everything 之前按内置扫描算，
+	// 这样即使 Everything 从头到尾不可用，行为也与改动前完全一致。
+	fileModeBuiltin launcherFileMode = iota
+	fileModeEverything
+)
+
+// launcherFileBackendName 把后端换成给前端用的字符串。
+func launcherFileBackendName(mode launcherFileMode) string {
+	if mode == fileModeEverything {
+		return "everything"
+	}
+	return "builtin"
 }
 
 // LauncherRevealPayload 是 fm:reveal 事件的载荷。Path 是要在文件管理器里定位的
@@ -114,17 +169,48 @@ type LauncherService struct {
 	// sysEntries 是开始菜单+桌面的 .lnk（整块替换，变动频率低），
 	// uwp 是 Get-StartApps 的产物（8 秒冷启动，绝不能每次重扫都跑），
 	// byRoot 是按搜索根分组的目录文件项（键为小写归一化路径）。
+	// fileMode 是 fileModeEverything 时，文件块走 files（Everything 快照），
+	// byRoot 恒为空 —— 递归扫描与用户目录监听都不参与。
 	sysEntries []LauncherEntry
 	uwp        []LauncherEntry
 	byRoot     map[string][]LauncherEntry
+	files      []LauncherEntry
+
+	// 文件块后端与刷新节奏（都在 mu 下读写；Everything 调用本身在锁外）。
+	fileMode        launcherFileMode
+	fileFp          uint64    // 上一轮文件块的指纹，用来判断要不要推 index-changed
+	fileRefreshing  bool      // 单飞：一轮快照没跑完不再起第二轮
+	lastFileRefresh time.Time // 上次拉 Everything 快照
+	lastProbe       time.Time // 上次探测 Everything 是否回来
+
+	// pinyinCache 让快照反复刷新时不必对同一批中文名字重算拼音面
+	// （go-pinyin 是 CPU 活，两万次调用不是白给的）。它自己一把锁：
+	// 建条目时不持 mu，免得拼音计算把搜索/呼出的关键路径挡在后面。
+	pinyinMu    sync.Mutex
+	pinyinCache map[string][2]string
 
 	watcher *launcherWatcher
 }
 
+// errEverythingUnavailable 是「这次没法用 Everything」的统一哨兵：SDK 没绑上、
+// Everything 客户端没在后台运行、索引还没读完都算。调用方一律回退内置扫描。
+var errEverythingUnavailable = errors.New("Everything 不可用")
+
+// 几个真实实现的入口做成变量，单测里换假实现（本机不一定装着 Everything，
+// 递归扫描也不想让它在单测里真去扫盘）。
+var (
+	everythingQueryPathsFn = everythingQueryPaths
+	everythingAvailableFn  = everythingAvailable
+	// scanDirFilesFn 是内置递归扫描的唯一调用门：用它取证「Everything 模式下
+	// 一次都没扫过盘」。
+	scanDirFilesFn = scanDirFiles
+)
+
 func NewLauncherService() *LauncherService {
 	s := &LauncherService{
-		prefs:  defaultPreferences(),
-		byRoot: make(map[string][]LauncherEntry),
+		prefs:       defaultPreferences(),
+		byRoot:      make(map[string][]LauncherEntry),
+		pinyinCache: make(map[string][2]string),
 	}
 	// 目录监听的真正启动在 Init（窗口就绪之后）；这里只把回调接好。
 	s.watcher = newPlatformWatcher(nil, func(roots []string) {
@@ -281,6 +367,10 @@ func (s *LauncherService) show(win *application.WebviewWindow) {
 	win.Focus()
 	// 通知页面重置输入并聚焦搜索框（webview 早就算好了 DOM，事件一来即清）。
 	win.EmitEvent(launcherEventShow, nil)
+	// 后台拉一次文件快照：Everything 的索引是实时的，每次呼出补齐一次，
+	// 就不必自己监用户目录（回退态下这个调用只会轻探一下 Everything 回来没有）。
+	// 它在 goroutine 里跑，IPC 慢决不拖累呼出手感。
+	go s.refreshFiles()
 
 	s.mu.Lock()
 	s.visible = true
@@ -334,13 +424,13 @@ func (s *LauncherService) rebuildIndex() error {
 	prefs := s.prefs
 	s.mu.Unlock()
 
-	// 全量扫：开始菜单/桌面一块、用户目录按根分块、UWP 跑一次。
-	sysEntries, seen := scanShortcutEntries()
-	dirEntries := scanDirFiles(prefs.LauncherDirs, prefs.LauncherExts, seen, nil)
+	// 全量扫：开始菜单/桌面一块、UWP 跑一次，文件块按当前后端取
+	// （Everything 快照与内置扫描互斥，只会走其中一条）。
+	sysEntries, _ := scanShortcutEntries()
 	uwp := loadUWPEntries()
-	grouped := groupDirEntries(dirEntries, prefs.LauncherDirs)
+	mode, files, grouped := s.loadFileEntries(prefs, sysEntries)
 
-	entries := assembleEntries(sysEntries, uwp, grouped)
+	entries := assembleEntries(sysEntries, uwp, grouped, files)
 	removed := 0
 	if deduped := dedupByTarget(entries); len(deduped) != len(entries) {
 		removed = len(entries) - len(deduped)
@@ -350,6 +440,10 @@ func (s *LauncherService) rebuildIndex() error {
 	s.mu.Lock()
 	s.indexing = false
 	s.sysEntries, s.uwp, s.byRoot = sysEntries, uwp, grouped
+	s.fileMode, s.files = mode, files
+	s.fileFp = fileFingerprint(files, grouped)
+	s.lastFileRefresh = time.Now()
+	s.lastProbe = s.lastFileRefresh
 	s.entries = entries
 	s.ready = true
 	n := len(entries)
@@ -361,7 +455,7 @@ func (s *LauncherService) rebuildIndex() error {
 
 	// 依照最终生效的搜索根重建监听（首次调用时顺带把监听拉起来）。
 	s.refreshWatcher()
-	log.Printf("启动器索引完成：%d 条（同目标合并 %d 条）", n, removed)
+	log.Printf("启动器索引完成：%d 条（文件后端=%s，同目标合并 %d 条）", n, launcherFileBackendName(mode), removed)
 
 	if pending {
 		if err := s.rebuildIndex(); err != nil {
@@ -390,7 +484,7 @@ func (s *LauncherService) rescanRoots(roots []string) {
 	s.indexing = true
 	prefs := s.prefs
 	sysEntries := s.sysEntries
-	uwp := s.uwp
+	mode := s.fileMode
 	s.mu.Unlock()
 
 	// 脏根分两拨：系统块（开始菜单/桌面）与用户目录根。两拨不互斥 ——
@@ -407,13 +501,14 @@ func (s *LauncherService) rescanRoots(roots []string) {
 		if pathUnderAny(r, sysRoots) {
 			sysDirty = true
 		}
-		if pathUnderAny(r, dirPaths) {
+		// Everything 在后端工作时用户目录根本没被监听，这里也绝不回落去扫它们。
+		if mode == fileModeBuiltin && pathUnderAny(r, dirPaths) {
 			dirRoots = append(dirRoots, r)
 		}
 	}
 
 	if sysDirty {
-		// 重扫系统块，但 UWP 不重跑（不改就复用，不付 PowerShell 冷启动）。
+		// 重扫系统块，但 UWP 不重跑（重组时直接复用 s.uwp，不付 PowerShell 冷启动）。
 		// scanShortcutEntries 永远返回非 nil 切片，这里就是整块替换：
 		// 开始菜单被清空时索引里的旧条目也该跟着消失。
 		sysEntries, _ = scanShortcutEntries()
@@ -421,7 +516,7 @@ func (s *LauncherService) rescanRoots(roots []string) {
 
 	var fresh map[string][]LauncherEntry
 	if len(dirRoots) > 0 {
-		scan := scanDirFiles(prefs.LauncherDirs, prefs.LauncherExts, shortcutSeenSet(sysEntries), dirRoots)
+		scan := scanDirFilesFn(prefs.LauncherDirs, prefs.LauncherExts, shortcutSeenSet(sysEntries), dirRoots)
 		fresh = groupDirEntries(scan, prefs.LauncherDirs)
 	}
 
@@ -437,12 +532,10 @@ func (s *LauncherService) rescanRoots(roots []string) {
 		}
 	}
 	s.sysEntries = sysEntries
-	entries := assembleEntries(sysEntries, uwp, s.byRoot)
 	// 与全量建索引走同一道手：刚出现的 exe 可能已经被某条 .lnk 指到，
 	// 不去重就会在列表里多出一条重复项（用户会看到两个一模一样的名字）。
-	entries = dedupByTarget(entries)
+	entries := s.reassembleLocked()
 	s.indexing = false
-	s.entries = entries
 	n := len(entries)
 	win := s.win
 	pending := s.rebuildPending
@@ -463,17 +556,25 @@ func (s *LauncherService) rescanRoots(roots []string) {
 	}
 }
 
-// assembleEntries 把三块数据拼成搜索用的扁平列表。拼音面在各条创建时已经生成
-// （见 launcherindex_windows.go），这里不再重算 —— 全量重建时那是几千次
-// go-pinyin 调用，白花 10ms 以上。
-func assembleEntries(sys, uwp []LauncherEntry, byRoot map[string][]LauncherEntry) []LauncherEntry {
-	out := make([]LauncherEntry, 0, len(sys)+len(uwp))
+// assembleEntries 把四块数据拼成搜索用的扁平列表：系统快捷方式、UWP、
+// 内置扫描的按根分组项、Everything 快照项（后两块只会有一块非空，
+// 见 launcherFileMode）。文件块排在最后，同目标去重时 .lnk 那份胜出。
+// 拼音面在各条创建时已经生成（见 launcherindex_windows.go），这里不再重算 ——
+// 全量重建时那是几千次 go-pinyin 调用，白花 10ms 以上。
+func assembleEntries(sys, uwp []LauncherEntry, byRoot map[string][]LauncherEntry, files []LauncherEntry) []LauncherEntry {
+	out := make([]LauncherEntry, 0, len(sys)+len(uwp)+len(files))
 	out = append(out, sys...)
 	out = append(out, uwp...)
 	for _, v := range byRoot {
 		out = append(out, v...)
 	}
-	return out
+	return append(out, files...)
+}
+
+// reassembleLocked 用当前四块重建扁平索引（含同目标去重）。调用方必须持有 s.mu。
+func (s *LauncherService) reassembleLocked() []LauncherEntry {
+	s.entries = dedupByTarget(assembleEntries(s.sysEntries, s.uwp, s.byRoot, s.files))
+	return s.entries
 }
 
 // groupDirEntries 把目录扫描结果按所属根分组（小写归一化路径为键）。
@@ -510,21 +611,25 @@ func shortcutSeenSet(sys []LauncherEntry) map[string]bool {
 	return seen
 }
 
-// refreshWatcher 按当前生效的搜索根重建监听。搜索根来自 prefs.LauncherDirs，
-// 外加开始菜单/桌面那四个（那里新增 .lnk 也算应用变化，同样值得重扫）。
+// refreshWatcher 按当前生效的搜索根重建监听。开始菜单/桌面那四个永远要监
+// （那里新增 .lnk 也算应用变化）；用户额外目录只在回退到内置扫描时才监 ——
+// Everything 模式下文件变化由它的 USN 索引负责，一个句柄都不该开。
 func (s *LauncherService) refreshWatcher() {
 	if s.watcher == nil {
 		return
 	}
 	s.mu.Lock()
-	dirs := s.prefs.LauncherDirs
+	dirs, mode := s.prefs.LauncherDirs, s.fileMode
 	s.mu.Unlock()
 
 	roots := make([]string, 0, len(dirs)+len(appShortcutWatchRoots()))
-	for _, d := range dirs {
-		roots = append(roots, d.Path)
+	if mode == fileModeBuiltin {
+		for _, d := range dirs {
+			roots = append(roots, d.Path)
+		}
 	}
 	roots = append(roots, appShortcutWatchRoots()...)
+	// setRoots 会先停掉旧句柄再按新根重开，所以后端切换时上一轮的目录监听自然被摘掉。
 	s.watcher.setRoots(roots)
 	s.watcher.start()
 }
@@ -553,6 +658,275 @@ func dedupByTarget(entries []LauncherEntry) []LauncherEntry {
 // LauncherRebuild 供前端或调试手动重建。
 func (s *LauncherService) LauncherRebuild() error { return s.rebuildIndex() }
 
+/* --------------------------------------------------------------------------- */
+/* 文件块：Everything 快照 / 内置扫描（两者互斥）                              */
+/* --------------------------------------------------------------------------- */
+
+// extSet 把后缀列表规整成小写集合：剪前导/尾随点、剪空白、丢空项。
+func extSet(exts []string) map[string]bool {
+	out := make(map[string]bool, len(exts))
+	for _, ex := range exts {
+		if ex = strings.ToLower(strings.Trim(ex, ".")); ex != "" {
+			out[ex] = true
+		}
+	}
+	return out
+}
+
+// mergeExtSets 返回 a ∪ b 的新集合，不改动入参（globalWant 会被多个目录共用）。
+func mergeExtSets(a, b map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(a)+len(b))
+	for k := range a {
+		out[k] = true
+	}
+	for k := range b {
+		out[k] = true
+	}
+	return out
+}
+
+// effectiveExts 算一个搜索根的有效后缀：全局 ∪ 该目录专属，按「全局先、专属后」
+// 稳定排序（集合迭代顺序不定，拼进查询串会让同一份配置产出不同查询）。
+func effectiveExts(d LauncherDir, globalExts []string) []string {
+	seen := make(map[string]bool, len(globalExts)+len(d.Exts))
+	out := make([]string, 0, len(globalExts)+len(d.Exts))
+	for _, ex := range append(append([]string(nil), globalExts...), d.Exts...) {
+		if ex = strings.ToLower(strings.Trim(ex, ". ")); ex != "" && !seen[ex] {
+			seen[ex] = true
+			out = append(out, ex)
+		}
+	}
+	return out
+}
+
+// buildEverythingQuery 给一个搜索根拼 Everything 查询串：只要文件、限定在该根之下、
+// 后缀在有效集里。没有根或没有有效后缀返回空串（那个根没东西可搜）。
+//
+// 引号里的根刻意不带尾分隔符：反斜杠紧跟闭引号的转义语义在不同 Everything 版本上
+// 不一定一致，宁可放宽候选集（E:\sc 会连 E:\sc2 一起捞进来）再由 pathWithinRoot
+// 本地收口。`file:` 与 `ext:` 也只负责缩小候选集：查询写法哪天不认了，本地校验
+// 仍会把结果守住，最坏是少收而不是错收。
+func buildEverythingQuery(d LauncherDir, globalExts []string) string {
+	root := cleanWatchRoot(strings.TrimSpace(d.Path))
+	if root == "" {
+		return ""
+	}
+	exts := effectiveExts(d, globalExts)
+	if len(exts) == 0 {
+		return ""
+	}
+	return `file: path:"` + root + `" ext:` + strings.Join(exts, ";")
+}
+
+// pathWithinRoot 判断 p 是否落在 root 之下（含 root 自身是盘符根的情形）。
+// 现成的 pathUnderAny 拿 root+"\" 做前缀比较，而 cleanWatchRoot 给盘符根留下的正是
+// 尾斜杠（"C:\"），拼出来就成了 "C:\\" 永远匹不上；这里按目录边界自己判。
+func pathWithinRoot(p, root string) bool {
+	pp := lowerPathKey(cleanWatchRoot(p))
+	rr := lowerPathKey(cleanWatchRoot(root))
+	if pp == "" || rr == "" {
+		return false
+	}
+	if pp == rr {
+		return true // 根自身（Everything 会把根目录本身也列出来）
+	}
+	if !strings.HasSuffix(rr, "\\") {
+		rr += "\\"
+	}
+	return strings.HasPrefix(pp, rr)
+}
+
+// hasDollarSegment 看路径里是否有以 `$` 开头的段（$RECYCLE.BIN、$MFT 一类）。
+// 内置扫描的 walk 从来不进这种目录，快照这边对齐同一条规则。
+func hasDollarSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '\\' || r == '/' }) {
+		if strings.HasPrefix(seg, "$") {
+			return true
+		}
+	}
+	return false
+}
+
+// pinyinFacesCached 取一个名字的拼音两面包，命中缓存就不重算 go-pinyin。
+// 计算本身在锁外做（pinyinFaces 是纯函数），锁只护那张表。
+func (s *LauncherService) pinyinFacesCached(name string) (string, string) {
+	s.pinyinMu.Lock()
+	cached, ok := s.pinyinCache[name]
+	s.pinyinMu.Unlock()
+	if ok {
+		return cached[0], cached[1]
+	}
+	full, short := pinyinFaces(name)
+	s.pinyinMu.Lock()
+	if s.pinyinCache == nil {
+		s.pinyinCache = make(map[string][2]string)
+	}
+	if len(s.pinyinCache) >= pinyinCacheMax {
+		s.pinyinCache = make(map[string][2]string)
+	}
+	s.pinyinCache[name] = [2]string{full, short}
+	s.pinyinMu.Unlock()
+	return full, short
+}
+
+// fileEntryFromPath 把一条 Everything 全路径变成索引项。收录口径在这里钉死：
+// 后缀要在该根的有效集里、路径不能穿 $ 开头的目录、不能与已收录的快捷方式同路径、
+// 也不能落在别的根的快照里（重叠根配一次只留一条）。
+func (s *LauncherService) fileEntryFromPath(path, root string, want map[string]bool, seen map[string]bool) (LauncherEntry, bool) {
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
+	if ext == "" || !want[ext] {
+		return LauncherEntry{}, false
+	}
+	if !pathWithinRoot(path, root) || hasDollarSegment(path) {
+		return LauncherEntry{}, false
+	}
+	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	if name == "" {
+		return LauncherEntry{}, false
+	}
+	key := strings.ToLower(path)
+	if seen[key] {
+		return LauncherEntry{}, false
+	}
+	seen[key] = true
+	full, short := s.pinyinFacesCached(name)
+	// Target 填自身：与内置扫描的目录文件项同形状，打分时的 exe 名那一面不靠解析。
+	return LauncherEntry{Name: name, Path: path, Target: path, PinyinFull: full, PinyinShort: short}, true
+}
+
+// loadFileEntries 取一次文件块快照，返回该用哪个后端、Everything 快照项、内置扫描
+// 的按根分组项。两条路互斥：Everything 查得动就绝不碰递归扫描（byRoot 返 nil），
+// 任一根查询失败（客户端没跑、DLL 没绑上）才整块退回内置扫描。
+func (s *LauncherService) loadFileEntries(prefs Preferences, sysEntries []LauncherEntry) (launcherFileMode, []LauncherEntry, map[string][]LauncherEntry) {
+	seen := shortcutSeenSet(sysEntries)
+	out := make([]LauncherEntry, 0, 256)
+	queried := 0
+	for _, d := range prefs.LauncherDirs {
+		q := buildEverythingQuery(d, prefs.LauncherExts)
+		if q == "" {
+			continue // 没配根或没有效后缀：这个根没东西可搜
+		}
+		remaining := launcherFileMaxEntries - len(out)
+		if remaining <= 0 {
+			log.Printf("启动器文件快照达到上限 %d 条，后面的目录不再收录：%s", launcherFileMaxEntries, d.Path)
+			break
+		}
+		paths, total, err := everythingQueryPathsFn(q, remaining)
+		if err != nil {
+			log.Printf("启动器文件搜索回退内置扫描：%v", err)
+			scan := scanDirFilesFn(prefs.LauncherDirs, prefs.LauncherExts, seen, nil)
+			return fileModeBuiltin, nil, groupDirEntries(scan, prefs.LauncherDirs)
+		}
+		queried++
+		want := extSet(effectiveExts(d, prefs.LauncherExts))
+		for _, p := range paths {
+			e, ok := s.fileEntryFromPath(p, d.Path, want, seen)
+			if !ok {
+				continue
+			}
+			out = append(out, e)
+			if len(out) >= launcherFileMaxEntries {
+				break
+			}
+		}
+		if total > len(paths) {
+			log.Printf("启动器 Everything 查询 %s 命中 %d 条，本轮只取 %d 条", d.Path, total, len(paths))
+		}
+	}
+	if queried == 0 {
+		// 一个根都没查（没配目录，或后缀整列被清空）：后端记成什么得靠探测，
+		// 否则设置页会一直显示「用 Everything」，而其实一次都没问过它。
+		if !everythingAvailableFn() {
+			scan := scanDirFilesFn(prefs.LauncherDirs, prefs.LauncherExts, seen, nil)
+			return fileModeBuiltin, nil, groupDirEntries(scan, prefs.LauncherDirs)
+		}
+		return fileModeEverything, nil, nil
+	}
+	return fileModeEverything, out, nil
+}
+
+// refreshFiles 后台刷新文件块。触发点是每次呼出启动器（show）与手动重建：
+// Everything 的索引是实时的，拉一次快照就把新增/删除的文件带进来，不需要自己监盘。
+//
+// 锁纪律：SDK 调用一律在 s.mu 之外（Everything 客户端卡住时不能把搜索、呼出
+// 一起堵死），取完结果再进锁换块、重组扁平索引。回退态下这里只做一次轻探测，
+// 绝不每次呼出重跑递归扫描（那是几秒的活，目录变化自有监听负责）。
+func (s *LauncherService) refreshFiles() {
+	s.mu.Lock()
+	if s.fileRefreshing || s.indexing {
+		s.mu.Unlock()
+		return // 一轮重建/重扫正在进行，它一会儿就是最新的
+	}
+	now := time.Now()
+	probing := false
+	if s.fileMode == fileModeEverything {
+		if !s.lastFileRefresh.IsZero() && now.Sub(s.lastFileRefresh) < everythingRefreshMinInterval {
+			s.mu.Unlock()
+			return
+		}
+	} else {
+		if !s.lastProbe.IsZero() && now.Sub(s.lastProbe) < everythingProbeCooldown {
+			s.mu.Unlock()
+			return
+		}
+		s.lastProbe = now
+		probing = true
+	}
+	s.fileRefreshing = true
+	prefs, sysEntries := s.prefs, s.sysEntries
+	s.mu.Unlock()
+
+	if probing && !everythingAvailableFn() {
+		s.mu.Lock()
+		s.fileRefreshing = false
+		s.mu.Unlock()
+		return
+	}
+
+	mode, files, grouped := s.loadFileEntries(prefs, sysEntries)
+
+	s.mu.Lock()
+	s.fileRefreshing = false
+	s.lastFileRefresh = time.Now()
+	fp := fileFingerprint(files, grouped)
+	changed := s.fileMode != mode || fp != s.fileFp
+	s.fileMode, s.files, s.byRoot, s.fileFp = mode, files, grouped, fp
+	entries := s.reassembleLocked()
+	n, fc, win := len(entries), len(files), s.win
+	s.mu.Unlock()
+
+	if !changed {
+		return
+	}
+	log.Printf("启动器文件块刷新（后端=%s）：%d 条，索引合计 %d 条", launcherFileBackendName(mode), fc, n)
+	// 后端换了要同步收/放用户目录的监听句柄。
+	s.refreshWatcher()
+	if win != nil {
+		win.EmitEvent(launcherEventIndexChanged, nil)
+	}
+}
+
+// fileFingerprint 给文件块算一个廉价指纹（路径集合的 FNV-64）：快照刷新后内容
+// 没变就不必推 index-changed，前端也不必白重查一次。
+func fileFingerprint(files []LauncherEntry, byRoot map[string][]LauncherEntry) uint64 {
+	paths := make([]string, 0, len(files))
+	for _, e := range files {
+		paths = append(paths, lowerPathKey(e.Path))
+	}
+	for _, v := range byRoot {
+		for _, e := range v {
+			paths = append(paths, lowerPathKey(e.Path))
+		}
+	}
+	sort.Strings(paths)
+	h := fnv.New64a()
+	for _, p := range paths {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	return h.Sum64()
+}
+
 // PickLauncherDir 弹原生选目录框，供设置页「添加目录」用。取消返空串而不是
 // 错误（与 PickKeyFile 同一套约定）；起始目录落在用户主目录。
 func (s *LauncherService) PickLauncherDir() (string, error) {
@@ -565,7 +939,7 @@ func (s *LauncherService) PickLauncherDir() (string, error) {
 	}
 	opts := &application.OpenFileDialogOptions{
 		Title:                "选择启动器搜索目录",
-		Message:              "选一个应用安装目录，启动器会递归搜索里面的可执行文件",
+		Message:              "选一个目录，启动器会搜它下面的可执行文件与配置的后缀类型文件（优先用 Everything 索引）",
 		CanChooseFiles:       false,
 		CanChooseDirectories: true,
 	}
@@ -590,7 +964,19 @@ func (s *LauncherService) PickLauncherDir() (string, error) {
 func (s *LauncherService) LauncherInfo() LauncherInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return LauncherInfo{Ready: s.ready, Count: len(s.entries), Indexing: s.indexing}
+	fileCount := len(s.files)
+	if s.fileMode == fileModeBuiltin {
+		for _, v := range s.byRoot {
+			fileCount += len(v)
+		}
+	}
+	return LauncherInfo{
+		Ready:       s.ready,
+		Count:       len(s.entries),
+		Indexing:    s.indexing,
+		FileBackend: launcherFileBackendName(s.fileMode),
+		FileCount:   fileCount,
+	}
 }
 
 // LauncherSearch 按查询模糊搜索引，返回按分排序的前 20 条。
@@ -717,7 +1103,7 @@ func searchEntries(entries []LauncherEntry, query string, limit int) []LauncherR
 	out := make([]LauncherResult, 0, len(entries))
 	if q == "" {
 		for _, e := range entries {
-			out = append(out, LauncherResult{Name: e.Name, Path: e.Path, Target: e.Target, Score: 0})
+			out = append(out, LauncherResult{Name: e.Name, Path: e.Path, Target: e.Target, Kind: launcherEntryKind(e), Score: 0})
 		}
 		sort.SliceStable(out, func(i, j int) bool {
 			return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
@@ -762,7 +1148,7 @@ func searchEntries(entries []LauncherEntry, query string, limit int) []LauncherR
 		if score <= 0 {
 			continue
 		}
-		out = append(out, LauncherResult{Name: e.Name, Path: e.Path, Target: e.Target, Score: score})
+		out = append(out, LauncherResult{Name: e.Name, Path: e.Path, Target: e.Target, Kind: launcherEntryKind(e), Score: score})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Score != out[j].Score {
