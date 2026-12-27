@@ -17,12 +17,32 @@ export const EDITOR_UPLOAD_TRIGGER = 'U\r'
 /** 整批附件传输完毕后，再用一次回车接受发文参数并进入正文编辑器。 */
 export const EDITOR_ENTER_TRIGGER = '\r'
 
+/**
+ * 编辑器附件上传是否可用：返回空串表示可用，否则是给用户看的原因。
+ *
+ * SSH 下不支持：水木 SSH 网关在发文设置页收到 U 后回的是 bbsupload.php 网页上传地址，
+ * 不会启动 ZMODEM rz（按 U 实测无任何 ZRINIT 帧，同一账号走 Telnet 才会回 ZRINIT）。
+ * 不能只依赖站点 enableZmodem：SSH 站点默认也开着这个开关，等 35 秒超时只会让人迷惑。
+ */
+export function editorAttachmentBlockReason(
+  protocolType: number,
+  state: 'post-options' | 'editing',
+  enableZmodem: boolean,
+): string {
+  if (protocolType === 1 || protocolType === 2) {
+    return 'SSH 连接不支持编辑器上传附件（水木 SSH 网关不启动 ZMODEM 接收）；请移除附件后回传正文，或改用 Telnet 连接/在网页上传附件'
+  }
+  if (state !== 'post-options') return '需停留在发文设置页才能上传附件'
+  if (!enableZmodem) return '站点未启用 ZMODEM，不能自动上传附件'
+  return ''
+}
+
 export interface EditorDraftHandoffIO {
   save(draft: EditorDraft): Promise<EditorDraft>
   delete(id: string): Promise<void>
 }
 
-/** 正文已写入远端后，先持久化防重复标记，再删除本地草稿。 */
+/** 正文已写入远端后，先持久化防重复标记，再删除本地草稿；手动保存过的草稿只标记不删除。 */
 export async function markEditorDraftSentAndDelete(
   draft: EditorDraft,
   io: EditorDraftHandoffIO,
@@ -30,7 +50,8 @@ export async function markEditorDraftSentAndDelete(
 ): Promise<EditorDraft> {
   const sent = await io.save({ ...draft, transferState: 'sent', synced: true, updatedAt: Date.now() })
   onSent?.(sent)
-  await io.delete(sent.id)
+  // 手动 Ctrl+S / 保存按钮保存过的草稿视为用户有意留档，回传后保留在草稿箱。
+  if (!sent.manualSaved) await io.delete(sent.id)
   return sent
 }
 

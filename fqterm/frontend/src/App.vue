@@ -521,15 +521,18 @@ registerCommand({
 registerCommand({
   id: 'editor.open',
   title: '本地文章编辑器：打开当前文章或新建草稿',
-  description: '顶栏「本地编辑」；在 BBS 发文页打开时可回传正文，其它情况只保存本地草稿',
+  description: '顶栏「编辑器」；在 BBS 发文页打开时可回传正文，其它情况只保存本地草稿',
   handler: () => openManualEditor(),
 })
 
 registerCommand({
   id: 'editor.drafts',
-  title: '本地文章编辑器：管理草稿',
-  description: '顶栏「草稿」；可继续编辑、删除，或关联到当前 BBS 发文页回传',
-  handler: () => { if (!editorDlg.show) draftDlg.show = true },
+  title: '本地文章编辑器：草稿箱',
+  description: '编辑器内「草稿箱」；可载入、删除草稿，确定后返回编辑器',
+  handler: () => {
+    if (!editorDlg.show) openManualEditor()
+    openDrafts()
+  },
 })
 
 // 编辑路径：命令住在 App 侧，但路径栏状态住在独立的 FileManagerView 里，
@@ -740,6 +743,7 @@ const prefsDlg = reactive({ show: false })
 const schemeDlg = reactive({ show: false })
 const editorDlg = reactive({
   show: false,
+  rev: 0,
   context: null as ComposeContext | null,
   draft: null as api.EditorDraft | null,
   cols: 80,
@@ -747,6 +751,7 @@ const editorDlg = reactive({
   error: '',
 })
 const draftDlg = reactive({ show: false })
+const editorComp = ref<{ focusEditor: () => void; saveNow: () => Promise<void> } | null>(null)
 let composingTab: TermTab | null = null
 const uploadedPaths = new Set<string>()
 let bodyInsertAttempted = false
@@ -788,9 +793,9 @@ function openCompose(tab: TermTab | null, context: ComposeContext | null, draft:
   if (context && (!tab || context.sessionId !== tab.id || tab.status !== 'connected')) return false
   // 没有稳定身份时只编辑本地草稿；旧草稿也不能仅凭同名/同端点自动关联到当前账号。
   if (context && !context.profileId) context = null
-  if (context && draft && !sameProfile(draft, context)) context = null
   keyseq.cancel('')
   resetEditorFlow()
+  editorDlg.rev++
   editorDlg.show = true
   editorDlg.context = context
   editorDlg.draft = draft
@@ -807,23 +812,54 @@ function openManualEditor() {
   openCompose(tab, context)
 }
 
-function openDraft(draft: api.EditorDraft) {
-  if (editorDlg.show || editorDlg.busy) return
-  draftDlg.show = false
-  const tab = activeTerm()
-  const current = tab?.site.hostType === 0 ? tab.composeContext() : null
-  const context = current && sameProfile(current, draft) && !draft.synced ? current : null
-  openCompose(tab, context, draft)
+/** 草稿箱现在只能从编辑器里面进（工具栏按钮 / 命令 editor.drafts）。 */
+async function openDrafts() {
+  if (!editorDlg.show || editorDlg.busy) return
+  // 先落盘再读列表，避免刚编辑的内容在草稿箱里还是旧快照。
+  await editorComp.value?.saveNow()
+  if (!editorDlg.show || editorDlg.busy) return
+  draftDlg.show = true
 }
 
-function openNewDraft() {
-  if (editorDlg.show || editorDlg.busy) return
+function closeDrafts() {
   draftDlg.show = false
-  openCompose(activeTerm(), null)
+  nextTick(() => editorComp.value?.focusEditor())
+}
+
+/** 当前终端是否停在 BBS 发文页；是则返回可绑定的会话与上下文。 */
+function currentComposeTarget(): { tab: TermTab; context: ComposeContext } | null {
+  const active = activeTerm()
+  const activeCtx = active?.site.hostType === 0 ? active.composeContext() : null
+  if (active && activeCtx) return { tab: active, context: activeCtx }
+  if (composingTab && composingTab.status === 'connected') {
+    const ctx = composingTab.composeContext()
+    if (ctx) return { tab: composingTab, context: ctx }
+  }
+  return null
+}
+
+/**
+ * 从草稿箱返回编辑器并载入所选草稿（null = 新建空白草稿）。
+ *
+ * BbsEditorDialog 的 draft 只在 setup 时初始化一次，编辑器还开着时换稿必须靠 rev
+ * 重新挂载。回传上下文按“当前终端是否停在 BBS 发文页”实时绑定：只要在发文页，
+ * 载入的草稿（不论它之前属于哪个站点）都可以直接回传；离开发文页则退回纯草稿编辑。
+ */
+function switchEditorDraft(draft: api.EditorDraft | null) {
+  if (editorDlg.busy) return
+  draftDlg.show = false
+  const prevTab = composingTab
+  const target = currentComposeTarget()
+  if (prevTab && target?.tab !== prevTab) prevTab.dismissCompose()
+  resetEditorFlow()
+  if (target && openCompose(target.tab, target.context, draft)) return
+  if (target) target.tab.dismissCompose()
+  openCompose(null, null, draft)
 }
 
 function closeEditor() {
   if (editorDlg.busy) return
+  draftDlg.show = false
   composingTab?.dismissCompose()
   resetEditorFlow()
   nextTick(() => insts[active.value]?.focus())
@@ -958,7 +994,7 @@ async function submitEditor(draft: api.EditorDraft) {
         .map((a) => a.path)
         .filter((path) => !uploadedPaths.has(path.toLowerCase()))
       if (pending.length) {
-        if (!current.canUploadAttachments) throw new Error('附件只能在发文设置页上传，并且站点必须启用 ZMODEM')
+        if (!current.canUploadAttachments) throw new Error(current.uploadBlockedReason || '附件只能在发文设置页上传，并且站点必须启用 ZMODEM')
         editorDlg.error = '正在上传附件…'
         await uploadEditorAttachments(tab, pending, (path) => uploadedPaths.add(path.toLowerCase()))
       }
@@ -1847,8 +1883,7 @@ const cur = computed(() => (active.value >= 0 ? { meta: tabs.value[active.value]
         <option v-for="s in schemes" :key="s.name" :value="s.name">{{ s.name }}</option>
       </select>
       <button @click="downloadDlg.show = true" title="下载管理器（Alt+Z 后再按 D）">下载</button>
-      <button @click="openManualEditor" :disabled="editorDlg.busy" title="打开本地文章编辑器">本地编辑</button>
-      <button @click="draftDlg.show = true" :disabled="editorDlg.busy" title="管理本地文章草稿">草稿</button>
+      <button @click="openManualEditor" :disabled="editorDlg.busy" title="打开本地文章编辑器（草稿箱在编辑器内）">编辑器</button>
       <button @click="schemeDlg.show = true" title="配色方案编辑">🎨</button>
       <button @click="kmDlg.show = true" title="键序列 / 热键编辑器（Emacs 风格）">⌨ 热键</button>
       <button @click="prefsDlg.show = true" title="偏好设置">⚙ 设置</button>
@@ -1937,10 +1972,10 @@ const cur = computed(() => (active.value >= 0 ? { meta: tabs.value[active.value]
     <SchemeDialog v-if="schemeDlg.show" :schemes="schemes" @close="schemeDlg.show = false"
                   @changed="async () => { schemes = await api.ListSchemes(); applySchemeToActive() }" />
     <DownloadManagerDialog v-if="downloadDlg.show" @close="closeDownloadManager" />
-    <BbsEditorDialog v-if="editorDlg.show" :context="editorDlg.context" :draft="editorDlg.draft"
+    <BbsEditorDialog v-if="editorDlg.show" :key="editorDlg.rev" ref="editorComp" :context="editorDlg.context" :draft="editorDlg.draft"
                     :cols="editorDlg.cols" :busy="editorDlg.busy" :error="editorDlg.error"
-                    @submit="submitEditor" @close="closeEditor" />
-    <DraftManagerDialog v-if="draftDlg.show" @edit="openDraft" @new="openNewDraft" @close="draftDlg.show = false" />
+                    @submit="submitEditor" @close="closeEditor" @drafts="openDrafts" />
+    <DraftManagerDialog v-if="draftDlg.show" @edit="switchEditorDraft" @new="switchEditorDraft(null)" @close="closeDrafts" />
     <ZmodemDialog v-if="zm.show" :info="zm" @cancel="onZmCancel" @close="zm.show = false" />
     <KeymapDialog v-if="kmDlg.show" :km="km" :gk="gk" @save="onKeymapSave" @close="kmDlg.show = false" />
   </div>

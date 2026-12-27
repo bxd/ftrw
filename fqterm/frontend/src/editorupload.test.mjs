@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EDITOR_ENTER_TRIGGER, EDITOR_UPLOAD_TRIGGER, markEditorDraftSentAndDelete, uploadEditorAttachmentsSequentially } from './editorupload.ts'
+import { EDITOR_ENTER_TRIGGER, EDITOR_UPLOAD_TRIGGER, editorAttachmentBlockReason, markEditorDraftSentAndDelete, uploadEditorAttachmentsSequentially } from './editorupload.ts'
 
 function fixture(paths = ['a.png', 'b.png', 'c.png']) {
   const calls = []
@@ -104,6 +104,20 @@ test('sent 标记保存失败时不删除草稿', async () => {
   assert.equal(deleted, false)
 })
 
+test('手动 Ctrl+S 保存过的草稿回传后不自动删除', async () => {
+  const calls = []
+  const draft = { id: 'draft-manual', revision: 2, transferState: 'sending', synced: false, updatedAt: 1, manualSaved: true }
+  const result = await markEditorDraftSentAndDelete(draft, {
+    async save(value) { calls.push(['save', value]); return { ...value, revision: value.revision + 1 } },
+    async delete(id) { calls.push(['delete', id]) },
+  })
+  assert.deepEqual(calls.map(([kind]) => kind), ['save'])
+  assert.equal(calls[0][1].manualSaved, true)
+  assert.equal(calls[0][1].transferState, 'sent')
+  assert.equal(calls[0][1].synced, true)
+  assert.equal(result.revision, 3)
+})
+
 test('删除失败时保留 sent 快照并向上报告', async () => {
   let saved
   await assert.rejects(markEditorDraftSentAndDelete({ id: 'draft-1' }, {
@@ -118,4 +132,20 @@ test('附件路径按 Windows 大小写不敏感规则去重', async () => {
   const f = fixture(['C:\\A.png', 'c:\\a.PNG', 'B.png'])
   await uploadEditorAttachmentsSequentially(f.tab, f.paths, f.io, (path) => f.uploaded.push(path))
   assert.deepEqual(f.uploaded, ['C:\\A.png', 'B.png'])
+})
+
+test('SSH 下发文设置页也禁止编辑器上传附件，即使站点开了 ZMODEM', () => {
+  for (const protocolType of [1, 2]) {
+    const reason = editorAttachmentBlockReason(protocolType, 'post-options', true)
+    assert.match(reason, /SSH/)
+  }
+})
+
+test('Telnet 发文设置页且启用 ZMODEM 时允许上传附件', () => {
+  assert.equal(editorAttachmentBlockReason(0, 'post-options', true), '')
+})
+
+test('非发文设置页或未启用 ZMODEM 时禁止上传附件并给出原因', () => {
+  assert.notEqual(editorAttachmentBlockReason(0, 'editing', true), '')
+  assert.notEqual(editorAttachmentBlockReason(0, 'post-options', false), '')
 })

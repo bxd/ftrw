@@ -192,9 +192,9 @@ onBeforeUnmount(() => { loadSeq++; actionSeq++ })
 
 <template>
   <div class="mask" @click.self="emit('close')">
-    <div class="dlg" role="dialog" aria-modal="true" aria-label="草稿管理" @keydown="onDialogKey">
+    <div class="dlg" role="dialog" aria-modal="true" aria-label="草稿箱" @keydown="onDialogKey">
       <div class="head">
-        <div><strong>草稿管理</strong><span class="count">{{ drafts.length }} 篇本地草稿 · 已选 {{ checkedIds.length }}</span></div>
+        <div><strong>草稿箱</strong><span class="count">{{ drafts.length }} 篇本地草稿 · 已选 {{ checkedIds.length }}</span></div>
         <button type="button" class="x" title="关闭（Esc）" @click="emit('close')">✕</button>
       </div>
       <div class="filter">
@@ -215,16 +215,16 @@ onBeforeUnmount(() => { loadSeq++; actionSeq++ })
         </li>
       </ul>
       <div v-if="loading && !drafts.length" class="empty">正在读取草稿…</div>
-      <div v-else-if="!filtered.length && !error" class="empty">{{ query ? '没有匹配的草稿' : '暂无草稿。进入 BBS 发文设置页后会自动打开本地编辑器。' }}</div>
+      <div v-else-if="!filtered.length && !error" class="empty">{{ query ? '没有匹配的草稿' : '暂无草稿。在编辑器中保存的草稿会出现在这里。' }}</div>
       <div v-if="error" class="message error" role="alert">{{ error }}</div>
       <div v-else-if="notice" class="message notice" role="status">{{ notice }}</div>
       <div class="foot">
-        <span class="hint">↑↓ 选择 · 空格 勾选 · Ctrl+A 全选 · Delete 删除 · Enter 编辑 · Esc 关闭</span>
+        <span class="hint">↑↓ 选择 · 空格 勾选 · Ctrl+A 全选 · Delete 删除 · Enter 载入 · Esc 返回编辑器</span>
         <div class="spacer" />
         <button type="button" :disabled="!filtered.length || busy" @click="selectAll">{{ allSelected ? '取消全选' : '全选' }}</button>
-        <button type="button" :disabled="!current || busy" @click="current && edit(current)">编辑</button>
+        <button type="button" class="primary" :disabled="!current || busy" title="返回编辑器并载入所选草稿" @click="current && edit(current)">确定</button>
         <button type="button" class="danger" :disabled="!selectedDrafts.length || busy" @click="askDelete">删除所选</button>
-        <button type="button" @click="emit('close')">关闭</button>
+        <button type="button" @click="emit('close')">返回</button>
       </div>
       <div v-if="confirming.length" class="confirm-mask" @click.self="cancelDelete">
         <div class="confirm-box" role="alertdialog" aria-modal="true" aria-label="确认删除草稿" @keydown.esc.stop.prevent="cancelDelete" @keydown="onConfirmKey">

@@ -593,6 +593,7 @@ export interface EditorDraft {
   updatedAt: number
   synced: boolean
   transferState?: '' | 'sending' | 'sent'
+  manualSaved?: boolean
 }
 
 export const ListEditorDrafts = (): Promise<EditorDraft[]> => Call.ByName(`${cfg}.ListEditorDrafts`)

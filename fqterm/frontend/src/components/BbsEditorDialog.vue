@@ -16,6 +16,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'submit', draft: api.EditorDraft): void
   (e: 'close'): void
+  (e: 'drafts'): void
 }>()
 
 function newID(): string {
@@ -24,13 +25,14 @@ function newID(): string {
 const now = Date.now()
 const draft = reactive<api.EditorDraft>({
   id: props.draft?.id || newID(),
-  profileId: props.draft?.profileId || props.context?.profileId || '',
+  // 在发文页打开/载入草稿时，站点、版面、标题以当前发文页为准，不用草稿里的旧快照。
+  profileId: props.context?.profileId || props.draft?.profileId || '',
   revision: props.draft?.revision || 0,
-  siteKey: props.draft?.siteKey || props.context?.siteKey || '',
-  siteName: props.draft?.siteName || props.context?.siteName || '',
-  mode: props.draft?.mode || props.context?.mode || 'new',
-  board: props.draft?.board || props.context?.board || '',
-  title: props.draft?.title ?? props.context?.title ?? '',
+  siteKey: props.context?.siteKey || props.draft?.siteKey || '',
+  siteName: props.context?.siteName || props.draft?.siteName || '',
+  mode: props.context?.mode || props.draft?.mode || 'new',
+  board: props.context?.board || props.draft?.board || '',
+  title: props.context?.title ?? props.draft?.title ?? '',
   body: normalizeLines(props.draft?.body || ''),
   quote: props.draft?.quote ?? props.context?.quote ?? '',
   attachments: (props.draft?.attachments || []).map((a) => ({ ...a })),
@@ -38,6 +40,7 @@ const draft = reactive<api.EditorDraft>({
   updatedAt: props.draft?.updatedAt || now,
   synced: !!props.draft?.synced,
   transferState: props.draft?.transferState || '',
+  manualSaved: !!props.draft?.manualSaved,
 })
 
 const editor = ref<HTMLTextAreaElement | null>(null)
@@ -62,9 +65,23 @@ let saveChain: Promise<void> = Promise.resolve()
 let disposed = false
 let submitted = false
 let handedOff = false
+// 有未落盘的编辑改动：决定卸载时是否补存，避免关闭/换稿时重复保存推高 revision。
+let editSeq = 0
+let dirty = false
+// 用户确认放弃未保存改动后关闭：卸载时不再补存。
+let skipUnmountSave = false
 const submitting = ref(false)
 const closing = ref(false)
+const discardConfirm = ref(false)
+const discardReason = ref('')
+const discardCancelBtn = ref<HTMLButtonElement | null>(null)
+const discardConfirmBtn = ref<HTMLButtonElement | null>(null)
 const locked = computed(() => !!props.busy || submitting.value || closing.value)
+// 当前连接/页面不允许上传附件（如 SSH：水木 SSH 网关不启动 ZMODEM），
+// 选文件/粘贴/拖放/文字转图片全链路都要拦在前面，不能等回传时才发现。
+const uploadBlocked = computed(() => !!props.context && !props.context.canUploadAttachments)
+const uploadBlockedMessage = computed(() => props.context?.uploadBlockedReason
+  || '当前页面不支持自动上传附件：需停留在发文设置页，并在站点配置中启用 ZMODEM。')
 const handoffBlocked = computed(() => draft.transferState === 'sending' || draft.transferState === 'sent')
 const handoffWarning = computed(() => handoffBlocked.value
   ? '这篇草稿已开始回传，不能重复提交；请先回终端检查远端正文，或新建草稿。'
@@ -82,14 +99,34 @@ const selectedText = () => {
 function snapshot(): api.EditorDraft {
   return JSON.parse(JSON.stringify({ ...draft, body: normalizeLines(draft.body), synced: false })) as api.EditorDraft
 }
+/** 保存失败若是 revision 过期（例如旧实例补存推高了版本），刷新版本后重试一次；已删草稿按新建写回。 */
+async function saveWithRevisionRetry(): Promise<api.EditorDraft> {
+  try {
+    return await api.SaveEditorDraft(snapshot())
+  } catch (e: any) {
+    const msg = String(e?.message || e)
+    if (msg.includes('草稿已被删除或已在别处更新')) {
+      draft.revision = 0
+    } else if (msg.includes('草稿已在别处更新')) {
+      const list = await api.ListEditorDrafts()
+      const latest = (list || []).find((item) => item.id === draft.id)
+      draft.revision = latest ? latest.revision : 0
+    } else {
+      throw e
+    }
+    return api.SaveEditorDraft(snapshot())
+  }
+}
 function save(): Promise<boolean> {
   if (disposed) return Promise.resolve(false)
   const seq = ++saveSeq
   saveState.value = 'saving'
   // 按调用顺序串行保存；任务真正执行时才取快照，确保队尾一定包含最新改动。
   const task = saveChain.then(async () => {
+    const rev = editSeq
     try {
-      const saved = await api.SaveEditorDraft(snapshot())
+      const saved = await saveWithRevisionRetry()
+      if (rev === editSeq) dirty = false
       if (!disposed) {
         draft.revision = saved.revision
         draft.updatedAt = saved.updatedAt
@@ -107,14 +144,18 @@ function save(): Promise<boolean> {
   saveChain = task.then(() => undefined)
   return task
 }
-async function saveNow() {
+async function saveNow(markManual = false) {
   if (locked.value) return
   localError.value = ''
+  // 手动保存（Ctrl+S / 保存按钮）的草稿回传后保留不删；自动保存与卸盘冲刷不标记。
+  if (markManual) draft.manualSaved = true
   if (saveTimer) { window.clearTimeout(saveTimer); saveTimer = undefined }
   await save()
 }
 function scheduleSave() {
   draft.synced = false
+  editSeq++
+  dirty = true
   if (saveTimer) window.clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => { saveTimer = undefined; void save() }, 700)
 }
@@ -175,11 +216,11 @@ function onEditorKey(e: KeyboardEvent) {
   else if (e.key.toLowerCase() === 'f') { e.preventDefault(); findOpen.value = true }
 }
 function onDialogKey(e: KeyboardEvent) {
-  if (imageOpen.value || e.defaultPrevented) return
+  if (imageOpen.value || discardConfirm.value || e.defaultPrevented) return
   if (isSaveShortcut(e)) {
     e.preventDefault()
     e.stopPropagation()
-    void saveNow()
+    void saveNow(true)
   } else if (isHandoffShortcut(e)) {
     e.preventDefault()
     e.stopPropagation()
@@ -263,6 +304,7 @@ function jumpLine() {
 // 选文件、粘贴 CF_HDROP、拖放文件共用同一条校验/入库链路。
 async function addPaths(paths: string[]): Promise<boolean> {
   if (locked.value || addingPaths.value) return false
+  if (uploadBlocked.value) { localError.value = uploadBlockedMessage.value; return false }
   const pending = newAttachmentPaths(paths, draft.attachments)
   if (!pending.length) return false
   const room = MAX_EDITOR_ATTACHMENTS - draft.attachments.length
@@ -289,6 +331,7 @@ async function addPaths(paths: string[]): Promise<boolean> {
 
 async function pickFiles() {
   if (locked.value || picking.value) return
+  if (uploadBlocked.value) { localError.value = uploadBlockedMessage.value; return }
   picking.value = true
   localError.value = ''
   try {
@@ -319,6 +362,10 @@ async function onPaste(e: ClipboardEvent) {
       return
     }
     if (data.imageBase64) {
+      if (uploadBlocked.value) {
+        localError.value = uploadBlockedMessage.value
+        return
+      }
       if (draft.attachments.length >= MAX_EDITOR_ATTACHMENTS) {
         localError.value = `一次最多 ${MAX_EDITOR_ATTACHMENTS} 个附件`
         return
@@ -352,6 +399,8 @@ async function onPaste(e: ClipboardEvent) {
 function onDragOver(e: DragEvent) {
   if (locked.value || !Array.from(e.dataTransfer?.types || []).includes('Files')) return
   e.preventDefault()
+  // 不支持上传时仍阻止默认拖放（否则 WebView 会直接打开本地文件），但不亮高亮。
+  if (uploadBlocked.value) return
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
   dragActive.value = true
 }
@@ -367,6 +416,7 @@ async function onDrop(e: DragEvent) {
 }
 function removeAttachment(index: number) { if (!locked.value) draft.attachments.splice(index, 1) }
 function openImage() {
+  if (uploadBlocked.value) { localError.value = uploadBlockedMessage.value; return }
   const el = editor.value
   const start = el?.selectionStart ?? 0
   const end = el?.selectionEnd ?? start
@@ -385,6 +435,7 @@ function openImage() {
 }
 function appendAttachment(a: api.EditorAttachment): boolean {
   if (locked.value) return false
+  if (uploadBlocked.value) { localError.value = uploadBlockedMessage.value; return false }
   if (draft.attachments.length >= MAX_EDITOR_ATTACHMENTS) { localError.value = `一次最多 ${MAX_EDITOR_ATTACHMENTS} 个附件`; return false }
   if (draft.attachments.some((item) => item.path.toLowerCase() === a.path.toLowerCase())) {
     localError.value = '该附件已经添加'
@@ -415,7 +466,10 @@ async function submit() {
   submitting.value = true
   try {
     if (saveTimer) { window.clearTimeout(saveTimer); saveTimer = undefined }
-    if (!await save()) { localError.value = '草稿尚未保存成功，请稍后重试'; return }
+    if (!await save()) {
+      if (!localError.value) localError.value = '草稿尚未保存成功，请稍后重试'
+      return
+    }
     handedOff = true
     emit('submit', snapshot())
   } finally {
@@ -427,14 +481,36 @@ async function close() {
   closing.value = true
   try {
     if (saveTimer) { window.clearTimeout(saveTimer); saveTimer = undefined }
-    if (!submitted && !await save()) {
-      localError.value = '最后改动尚未保存成功，已保留编辑器；请重试关闭或提交'
+    if (!submitted && dirty && !await save()) {
+      discardReason.value = localError.value || '草稿保存失败'
+      discardConfirm.value = true
+      nextTick(() => discardCancelBtn.value?.focus())
       return
     }
     emit('close')
   } finally {
     closing.value = false
   }
+}
+function cancelDiscard() {
+  discardConfirm.value = false
+  nextTick(() => editor.value?.focus({ preventScroll: true }))
+}
+function discardAndClose() {
+  if (locked.value) return
+  discardConfirm.value = false
+  skipUnmountSave = true
+  emit('close')
+}
+function onDiscardKey(e: KeyboardEvent) {
+  if (e.key !== 'Tab' && !e.key.startsWith('Arrow')) return
+  e.preventDefault()
+  const next = document.activeElement === discardCancelBtn.value ? discardConfirmBtn.value : discardCancelBtn.value
+  next?.focus()
+}
+function onEscape() {
+  if (discardConfirm.value) cancelDiscard()
+  else void close()
 }
 function fmtSize(n: number): string { return n >= 1048576 ? `${(n / 1048576).toFixed(1)} MiB` : `${Math.max(1, Math.round(n / 1024))} KiB` }
 
@@ -444,6 +520,11 @@ function keepEditorFocus(e: MouseEvent) {
   e.preventDefault()
   editor.value?.focus({ preventScroll: true })
 }
+
+/** 草稿箱等上层弹窗关闭后，把焦点还给正文。 */
+function focusEditor() { editor.value?.focus({ preventScroll: true }) }
+// 打开草稿箱前先用 saveNow 冲刷未落盘的改动，保证列表内容与编辑器一致。
+defineExpose({ focusEditor, saveNow })
 
 onMounted(() => {
   history.value = [draft.body]
@@ -457,22 +538,22 @@ onBeforeUnmount(() => {
   offEditorDrop?.()
   offEditorDrop = null
   if (saveTimer) { window.clearTimeout(saveTimer); saveTimer = undefined }
-  // 正常关闭已 await 最后保存；这里只兜底应用退出/父组件直接卸载。
-  if (!submitted && !handedOff) void save()
+  // 正常关闭/换稿已落盘或用户已放弃改动；这里只兜底应用退出等仍有未保存改动的情况。
+  if (!submitted && !handedOff && !skipUnmountSave && dirty) void save()
   disposed = true
 })
 </script>
 
 <template>
   <div class="mask" @mousedown.self="keepEditorFocus" @click.self="keepEditorFocus">
-    <div class="dlg" role="dialog" aria-modal="true" aria-label="本地文章编辑器" @keydown="onDialogKey" @keydown.esc.stop.prevent="close">
+    <div class="dlg" role="dialog" aria-modal="true" aria-label="本地文章编辑器" @keydown="onDialogKey" @keydown.esc.stop.prevent="onEscape">
       <div class="head">
         <span>本地文章编辑器 <i>{{ context ? (context.mode === 'reply' ? '回帖' : '发文') : '草稿' }}</i></span>
         <button class="x" :disabled="locked" @click="close">✕</button>
       </div>
       <div class="meta">
         <label>站点<input :value="draft.siteName" disabled></label>
-        <label>版面<input v-model="draft.board" :disabled="locked" placeholder="（未识别）"></label>
+        <label>版面<input v-model="draft.board" :disabled="locked || !!context" placeholder="（未识别）" :title="context ? '版面以 BBS 发文页为准，回传不修改版面' : '草稿关联版面'"></label>
         <label>标题<input v-model="draft.title" :disabled="locked || !!context" :title="context ? '回传只修改正文，标题以 BBS 发文设置为准' : '文章标题'"></label>
       </div>
       <div class="toolbar">
@@ -487,8 +568,10 @@ onBeforeUnmount(() => {
         <button :disabled="locked" @click="transform('vertical')">转竖排</button>
         <button :disabled="locked || !draft.quote?.trim()" @click="insertQuote">插入最近引用</button>
         <span class="sep" />
-        <button :disabled="locked || picking" @click="pickFiles">{{ picking ? '选择中…' : '添加附件' }}</button>
-        <button :disabled="locked" @click="openImage">文字转图片</button>
+        <button :disabled="locked || picking || uploadBlocked" :title="uploadBlocked ? uploadBlockedMessage : ''" @click="pickFiles">{{ picking ? '选择中…' : '添加附件' }}</button>
+        <button :disabled="locked || uploadBlocked" :title="uploadBlocked ? uploadBlockedMessage : ''" @click="openImage">文字转图片</button>
+        <span class="sep" />
+        <button :disabled="locked" title="打开草稿箱，选择草稿载入编辑器" @click="emit('drafts')">草稿箱</button>
       </div>
       <div v-if="findOpen" class="findbar">
         <input v-model="find.text" :disabled="locked" placeholder="查找" @keydown.enter="findNext">
@@ -502,8 +585,8 @@ onBeforeUnmount(() => {
           <span>{{ a.generated ? '[图片]' : '[附件]' }} {{ a.name }}</span><span>{{ fmtSize(a.size) }}</span><button :disabled="locked" @click="removeAttachment(i)">移除</button>
         </div>
       </div>
-      <div class="warning" v-if="context && !context.canUploadAttachments && draft.attachments.length">
-        当前页面不支持自动上传附件：需停留在发文设置页，并在站点配置中启用 ZMODEM。
+      <div class="warning" v-if="uploadBlocked">
+        {{ uploadBlockedMessage }}
       </div>
       <textarea
         ref="editor"
@@ -527,20 +610,31 @@ onBeforeUnmount(() => {
         <span class="save-state" :class="saveState">{{ saveState === 'saving' ? '正在保存…' : saveState === 'saved' ? '草稿已保存' : '草稿保存失败' }} · {{ stats.chars }} 字符 · {{ stats.lines }} 行</span>
         <div class="actions">
           <button :disabled="locked" @click="close">关闭</button>
-          <button :disabled="locked" title="Ctrl+S" @click="saveNow">保存</button>
+          <button :disabled="locked" title="Ctrl+S" @click="saveNow(true)">保存</button>
           <button v-if="context" class="primary" :disabled="locked || handoffBlocked" title="Ctrl+W" @click="submit">
             {{ locked ? '正在回传…' : handoffBlocked ? '已开始回传' : '回传' }}
           </button>
         </div>
       </div>
       <TextImageDialog v-if="imageOpen" :initial-text="imageText" @add="addAttachment" @close="imageOpen = false" />
+      <div v-if="discardConfirm" class="confirm-mask" @click.self="cancelDiscard">
+        <div class="confirm-box" role="alertdialog" aria-modal="true" aria-label="确认放弃未保存改动" @keydown="onDiscardKey" @keydown.esc.stop.prevent="cancelDiscard">
+          <h3>草稿保存失败</h3>
+          <p>{{ discardReason }}</p>
+          <p>仍要关闭编辑器吗？未保存的改动将丢失。</p>
+          <div class="confirm-actions">
+            <button ref="discardCancelBtn" type="button" @click="cancelDiscard">继续编辑</button>
+            <button ref="discardConfirmBtn" type="button" class="danger" @click="discardAndClose">放弃改动并关闭</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
 .mask { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.58); display: flex; align-items: center; justify-content: center; }
-.dlg { width: min(1100px, 96vw); height: min(820px, 92vh); display: flex; flex-direction: column; background: #24272e; border: 1px solid #3d424b; border-radius: 10px; color: #d5d9e0; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
+.dlg { position: relative; width: min(1100px, 96vw); height: min(820px, 92vh); display: flex; flex-direction: column; background: #24272e; border: 1px solid #3d424b; border-radius: 10px; color: #d5d9e0; box-shadow: 0 12px 40px rgba(0,0,0,.5); }
 .head { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font-weight: 600; border-bottom: 1px solid #33373f; }
 .head i { margin-left: 8px; color: #6ab0f3; font-size: 12px; font-style: normal; }
 .x { background: none; border: none; color: #8a919e; cursor: pointer; }
@@ -572,5 +666,9 @@ input, textarea { box-sizing: border-box; background: #1b1d22; color: #d5d9e0; b
 .actions { display: flex; gap: 8px; }
 button { background: #2f333b; color: #d5d9e0; border: 1px solid #3d424b; border-radius: 5px; padding: 6px 14px; cursor: pointer; }
 button.primary { background: #2f74c0; border-color: #2f74c0; color: white; }
+button.danger { color: #f09a90; border-color: #71423e; }
 button:disabled { opacity: .45; cursor: default; }
+.confirm-mask { position: absolute; inset: 0; z-index: 2; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.65); }
+.confirm-box { width: min(420px, 86vw); padding: 20px; background: #292d35; border: 1px solid #555c68; border-radius: 9px; box-shadow: 0 12px 36px rgba(0,0,0,.55); }
+.confirm-box h3 { margin: 0 0 10px; font-size: 15px; }.confirm-box p { margin: 8px 0; color: #aab1bc; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 </style>

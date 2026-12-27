@@ -33,6 +33,8 @@ type EditorDraft struct {
 	Synced      bool               `json:"synced"`
 	// TransferState 在首次写入远端前落盘；关闭重开后仍能阻止重复灌入整篇或半篇正文。
 	TransferState string `json:"transferState,omitempty"`
+	// ManualSaved 表示用户手动按过 Ctrl+S / 保存按钮；回传后保留草稿不自动删除。
+	ManualSaved bool `json:"manualSaved,omitempty"`
 }
 
 func normalizeEditorDraft(d EditorDraft) EditorDraft {

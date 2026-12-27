@@ -12,6 +12,7 @@ import { extractURLSpans, hostSpanAt, ipSpanAt, scanLines, urlSpanAt, type Previ
 import { detectPageState, hitTest, inSpan, parsePostOptionsFields, rowColumnText, visibleText, type Hit, type PageState, type Screen } from './menuclick'
 import { foregroundFor, makeSgrFilter, type SgrFilter } from './sgrfilter'
 import { normalizeLines } from './posttransform'
+import { editorAttachmentBlockReason } from './editorupload'
 
 /**
  * 中英分别字体：xterm.js 只有一个 fontFamily，但 CSS 字体栈是按字符逐个回退的
@@ -167,6 +168,8 @@ export interface ComposeContext {
   quote: string
   state: 'post-options' | 'editing'
   canUploadAttachments: boolean
+  /** canUploadAttachments 为 false 时给用户看的原因；可用时为空串。 */
+  uploadBlockedReason: string
 }
 
 export class TermTab {
@@ -999,6 +1002,7 @@ export class TermTab {
     const { title, board } = parsePostOptionsFields(text)
     const reply = /回帖|Re\s*:/i.test(text) || /^Re\s*:/i.test(title)
     const profileId = this.site.profileId || ''
+    const uploadBlockedReason = editorAttachmentBlockReason(this.site.protocolType, state, !!this.site.enableZmodem)
     return {
       sessionId: this.id,
       profileId,
@@ -1009,7 +1013,8 @@ export class TermTab {
       title,
       quote: this.lastReadingText.slice(0, 12000),
       state,
-      canUploadAttachments: state === 'post-options' && !!this.site.enableZmodem,
+      canUploadAttachments: uploadBlockedReason === '',
+      uploadBlockedReason,
     }
   }
 
